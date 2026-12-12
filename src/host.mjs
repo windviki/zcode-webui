@@ -302,6 +302,21 @@ export function handshake(child) {
 const HOST16_PORT_ID = 'renderer-1';
 const HOST_VERBOSE = process.env.ZCODE_WEBUI_HOST_VERBOSE === '1';
 const PORT_SHIM = path.join(path.dirname(fileURLToPath(import.meta.url)), 'port-shim.mjs');
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Normalize a persisted or caller-supplied deviceId into a valid UUID string
+// (host >= 4.x validates `deviceMid` as a UUID; legacy device-id.json files
+// stored "zcode-webui-<uuid>", so stripping that prefix preserves the existing
+// machine identity while fixing Invalid UUID errors).
+export function normalizeDeviceId(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (UUID_RE.test(s)) return s.toLowerCase();
+  if (s.startsWith('zcode-webui-')) {
+    const stripped = s.slice('zcode-webui-'.length);
+    if (UUID_RE.test(stripped)) return stripped.toLowerCase();
+  }
+  return '';
+}
 
 function createHost16LogSink(log) {
   // The 3.16 host is chatty on stdout/stderr; keep first occurrences and count
@@ -413,12 +428,11 @@ export function createHost16({
     if (m.__z === 'ready') { pipe.preloadReady = true; return; }
     if (m.__z === 'pp') {
       const msg = m.msg || {};
-      // >= 3.18 hands credential encrypt/decrypt to its "main process" over the
-      // utility-process port (src/port-shim.mjs relays it here). Unanswered, the
-      // host never finishes starting: configRuntime.start() and
-      // oauth.restoreCachedSessionState hang, the renderer's
-      // isRestoringOAuthSession stays true and the UI sits on the startup
-      // spinner (2026-11-16, 3.18.2 trial). See src/credential-cipher.mjs.
+      // >= 3.18 hands credential encrypt/decrypt to its "main process" over
+      // `process.parentPort`. `src/port-shim.mjs` now answers these locally
+      // in-process so they never hit IPC head-of-line blocking behind UI frames;
+      // keep this parent-side handler as a harmless fallback. See
+      // src/credential-cipher.mjs.
       if (msg.type === 'credential-cipher-request') {
         const reply = handleCredentialCipherRequest(msg, (line) => {
           if (process.env.ZCODE_WEBUI_CREDENTIAL_DEBUG === '1') log('[host16] ' + line);
@@ -449,7 +463,11 @@ export function createHost16({
     }
     if (m.__z === 'port') {
       pipe.framesOut++;
-      const buf = Buffer.isBuffer(m.d) ? m.d : Buffer.from(m.d);
+      const buf = Buffer.isBuffer(m.d)
+        ? m.d
+        : (ArrayBuffer.isView(m.d)
+          ? Buffer.from(m.d.buffer, m.d.byteOffset, m.d.byteLength)
+          : Buffer.from(m.d));
       if (pipe.onFrame && !pipe.closed) { try { pipe.onFrame(buf); } catch (_e) { /* ignore */ } }
       return;
     }
@@ -491,10 +509,11 @@ export function createHost16({
       log('[host16] preload did not report ready, sending init-local anyway');
     }
     const builtin = path.join(root, 'config', 'provider', 'zcode-builtin.json');
+    const normalizedMid = normalizeDeviceId(deviceId);
     const initMsg = {
       type: 'init-local',
       databaseStartupId: startupId,
-      deviceMid: deviceId || undefined,
+      deviceMid: normalizedMid || undefined,
       workspacePath: workspace || undefined,
       agentWarmupTargets: workspace ? [{ workspacePath: workspace }] : undefined,
       agentSpawnFallbackCwd: workspace || process.cwd(),

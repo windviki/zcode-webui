@@ -25,6 +25,10 @@
 // belongs to stream transports only, see frame.mjs).
 import { EventEmitter } from 'node:events';
 import { appendFileSync } from 'node:fs';
+import { handleCredentialCipherRequest } from './credential-cipher.mjs';
+
+const HOST_VERBOSE = process.env.ZCODE_WEBUI_HOST_VERBOSE === '1';
+const CREDENTIAL_DEBUG = process.env.ZCODE_WEBUI_CREDENTIAL_DEBUG === '1';
 
 // Diagnostic trace (ZCODE_WEBUI_SHIM_TRACE=<path>): every control/port message
 // between the host and this agent, with a monotonic timestamp. Used to locate
@@ -61,7 +65,7 @@ class RelayPort extends EventEmitter {
   }
 
   addEventListener(type, fn) {
-    this.on(type, (ev) => fn(ev));
+    this.on(type, fn);
   }
 
   removeEventListener(type, fn) {
@@ -77,6 +81,33 @@ class RelayPort extends EventEmitter {
 
 class ParentPort extends EventEmitter {
   postMessage(msg, transfer) {
+    // Handle credential-cipher-request locally in-process so it NEVER queues
+    // behind high-rate UI frames on the single host <-> server IPC channel
+    // (avoids 180s+ timeouts when the server event loop or IPC is busy).
+    // Deliver asynchronously via queueMicrotask to preserve real MessagePort
+    // semantics (callers expect async message delivery after postMessage).
+    if (msg && typeof msg === 'object' && msg.type === 'credential-cipher-request') {
+      tr('local', 'credential-cipher-request', 0);
+      const reply = handleCredentialCipherRequest(msg, (line) => {
+        if (CREDENTIAL_DEBUG) {
+          try { process.stderr.write('[port-shim] ' + line + '\n'); } catch (_e) { /* ignore */ }
+        }
+      });
+      if (reply) {
+        queueMicrotask(() => {
+          tr('local', 'credential-cipher-result', 0);
+          this.emit('message', { data: reply, ports: [] });
+        });
+      }
+      return;
+    }
+
+    // Filter high-volume structured 'info' logs before v8.serialize + IPC when
+    // verbose host logging is disabled (the parent would discard them anyway).
+    if (!HOST_VERBOSE && msg && typeof msg === 'object' && msg.type === 'log' && msg.level === 'info') {
+      return;
+    }
+
     const ids = [];
     if (Array.isArray(transfer)) {
       for (const p of transfer) if (p instanceof RelayPort) ids.push(p.id);

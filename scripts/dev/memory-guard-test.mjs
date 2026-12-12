@@ -17,7 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   decideMemoryAction, createMemoryGuard, resolveMemoryThresholds,
-  sampleSystemMemory, sampleHostRssMb, sampleHostFootprintMb, collectHostPids,
+  sampleSystemMemory, sampleHostRssMb, sampleHostFootprintMb, sampleHostTreeFootprintMb, collectHostPids,
 } from '../../src/memory-guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -209,6 +209,44 @@ const base = { now: T0, lastReclaimAt: 0, lastWarnAt: 0, swapFreeMb: 0 };
     fp && Number.isFinite(fp.rssMb) && fp.rssMb > 0 && Number.isFinite(fp.swapMb) && fp.swapMb >= 0 &&
     fp.footprintMb === fp.rssMb + fp.swapMb, JSON.stringify(fp));
   check('sampleHostFootprintMb() returns null for a dead pid', sampleHostFootprintMb(999999) === null);
+
+  const tree = sampleHostTreeFootprintMb(process.pid);
+  check('sampleHostTreeFootprintMb() reports self + tree footprint and childCount',
+    tree && tree.treeFootprintMb >= tree.footprintMb && Number.isFinite(tree.childCount) && tree.childCount >= 0,
+    JSON.stringify(tree));
+  check('sampleHostTreeFootprintMb() returns null for a dead pid', sampleHostTreeFootprintMb(999999) === null);
+}
+
+// ---- tree footprint accounting (4.2 7x zcode-cli + 14x MCP replay) --------
+{
+  const TH42 = {
+    warnRssMb: 929, killRssMb: 1238, minAvailMb: 2572, hardRssMb: 3096, softAvailMb: 4630,
+    treeWarnMb: 3096, cooldownMs: 300000, warnRepeatMs: 300000,
+  };
+  // Host itself is only 470MB (< warn 929MB), but its 22 descendants eat 5356MB (tree 5826MB)
+  const d = decideMemoryAction({
+    hosts: [{ pid: 1001868, rssMb: 269, swapMb: 201, footprintMb: 470, treeRssMb: 2493, treeSwapMb: 3333, treeFootprintMb: 5826, childCount: 22 }],
+    memAvailableMb: 5163, swapFreeMb: 16318, now: T0, lastReclaimAt: 0, lastWarnAt: 0,
+  }, TH42);
+  check('4.2 replay: huge child tree warns & flags treePressure without killing live host',
+    d.action === 'warn' && d.treePressure === true && d.hostTreeFootprintMb === 5826 && d.hostChildCount === 22 && /host tree footprint=5826MB/.test(d.reason),
+    JSON.stringify(d));
+
+  const guard = createMemoryGuard({
+    config: { ...POLICY, treeWarnPct: 0.20, treeWarnMbFloor: 2048, treeWarnMbOverride: null, enabled: true, intervalMs: 1000, warnRepeatMs: 300000, cooldownMs: 300000 },
+    getHosts: () => [1001868],
+    footprintReader: () => ({ rssMb: 269, swapMb: 201, footprintMb: 470, treeRssMb: 2493, treeSwapMb: 3333, treeFootprintMb: 5826, childCount: 22 }),
+    selfReader: () => ({ rssMb: 169, swapMb: 142, footprintMb: 311 }),
+    sysReader: () => THIS_BOX,
+    now: () => T0,
+  });
+  const td = guard.tick(() => { throw new Error('must not kill host for child tree'); });
+  const snap = guard.snapshot();
+  check('guard snapshot exposes server footprint, host tree metrics and treePressure',
+    td.action === 'warn' && snap.treePressure === true &&
+    snap.server && snap.server.footprintMb === 311 &&
+    snap.hosts[0].treeFootprintMb === 5826 && snap.hosts[0].childCount === 22,
+    JSON.stringify({ s: snap.server, h: snap.hosts[0], p: snap.treePressure }));
 }
 
 // ---- footprint accounting (2026-11-16 postmortem replay) ------------------
@@ -282,8 +320,8 @@ const attrEnv = {
   check('big Buffer allocations produce a spike report',
     /mem-attribution: build=1 spike=\+/.test(r.stderr), (r.stderr || '').split('\n').slice(-3).join(' | '));
   check('report names the allocation site', /Buffer\.alloc/.test(r.stderr), (r.stderr || '').split('\n').slice(-4).join(' | '));
-  check('report includes memory numbers and handles line',
-    /rss=\d|external=/.test(r.stderr) && /handles:/.test(r.stderr), (r.stderr || '').slice(0, 200));
+  check('report includes memory numbers, pid/proc and handles line',
+    /pid=\d+/.test(r.stderr) && /rss=\d|external=/.test(r.stderr) && /handles:/.test(r.stderr), (r.stderr || '').slice(0, 240));
 }
 {
   const script = `

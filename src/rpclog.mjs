@@ -45,8 +45,67 @@ export function decodeRpc(payload) {
 
 // Header-only decode that also reports where the body bytes start, so a mux can
 // splice the payload with a rewritten header while keeping the body untouched.
+// Fast path avoids temporary tuple/array/subarray allocations for standard
+// 1..4 element headers (ints, strings, undefined) that make up 100% of hot
+// RPC traffic (up to 500+ frames/s).
 export function decodeRpcHeader(payload) {
+  if (!payload || payload.length < 2) return null;
   try {
+    if (payload[0] === 4) {
+      let off = 1;
+      let headerLen = 0, shift = 0;
+      for (;;) {
+        if (off >= payload.length) return null;
+        const b = payload[off++];
+        headerLen |= (b & 127) << shift;
+        if (!(b & 128)) break;
+        shift += 7;
+      }
+      headerLen = headerLen >>> 0;
+      if (headerLen <= 4) {
+        let type, id, channel, method;
+        let fast = true;
+        for (let i = 0; i < headerLen; i++) {
+          if (off >= payload.length) return null;
+          const t = payload[off++];
+          let val;
+          if (t === 6) {
+            let v = 0, n = 0;
+            for (;;) {
+              if (off >= payload.length) return null;
+              const b = payload[off++];
+              v |= (b & 127) << n;
+              if (!(b & 128)) break;
+              n += 7;
+            }
+            val = v >>> 0;
+          } else if (t === 1) {
+            let len = 0, n = 0;
+            for (;;) {
+              if (off >= payload.length) return null;
+              const b = payload[off++];
+              len |= (b & 127) << n;
+              if (!(b & 128)) break;
+              n += 7;
+            }
+            len = len >>> 0;
+            if (off + len > payload.length) return null;
+            val = payload.toString('utf8', off, off + len);
+            off += len;
+          } else if (t === 0) {
+            val = undefined;
+          } else {
+            fast = false;
+            break;
+          }
+          if (i === 0) type = val;
+          else if (i === 1) id = val;
+          else if (i === 2) channel = val;
+          else if (i === 3) method = val;
+        }
+        if (fast) return { type, id, channel, method, headerEnd: off, headerLen };
+      }
+    }
     const [header, off] = deserialize(payload, 0);
     if (!Array.isArray(header)) return null;
     return { type: header[0], id: header[1], channel: header[2], method: header[3], headerEnd: off, headerLen: header.length };
@@ -65,6 +124,23 @@ function vqlBytes(v) {
   return Buffer.from(b);
 }
 
+function vqlEncodedLen(v) {
+  v = v >>> 0;
+  let n = 1;
+  while (v >= 128) { v = v >>> 7; n++; }
+  return n;
+}
+
+function writeVQLInto(buf, off, v) {
+  v = v >>> 0;
+  while (v >= 128) {
+    buf[off++] = (v & 127) | 128;
+    v = v >>> 7;
+  }
+  buf[off++] = v;
+  return off;
+}
+
 // Byte length of the VQL varint starting at buf[off].
 function vqlByteLen(buf, off) {
   let n = 0;
@@ -78,18 +154,22 @@ function vqlByteLen(buf, off) {
 export function rewriteRpcId(payload, newId) {
   try {
     // payload[0] must be the array preset (4); [1] = element count (VQL)
-    if (payload[0] !== 4) return null;
+    if (!payload || payload[0] !== 4) return null;
     const afterLen = 1 + vqlByteLen(payload, 1);
     if (payload[afterLen] !== 6) return null;              // type element: preset 6
     const typeVqlLen = vqlByteLen(payload, afterLen + 1);
     const idPresetOff = afterLen + 1 + typeVqlLen;
     if (payload[idPresetOff] !== 6) return null;           // id element: preset 6
-    const idVqlLen = vqlByteLen(payload, idPresetOff + 1);
-    return Buffer.concat([
-      payload.subarray(0, idPresetOff + 1),
-      vqlBytes(newId),
-      payload.subarray(idPresetOff + 1 + idVqlLen),
-    ]);
+    const idOff = idPresetOff + 1;
+    const idVqlLen = vqlByteLen(payload, idOff);
+    const tailOff = idOff + idVqlLen;
+    if (tailOff > payload.length) return null;
+    const newVqlLen = vqlEncodedLen(newId);
+    const out = Buffer.allocUnsafe(payload.length - idVqlLen + newVqlLen);
+    payload.copy(out, 0, 0, idOff);
+    writeVQLInto(out, idOff, newId);
+    payload.copy(out, idOff + newVqlLen, tailOff, payload.length);
+    return out;
   } catch (_e) {
     return null;
   }

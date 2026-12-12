@@ -158,7 +158,9 @@
 
   function report(deltaExternal, deltaBytes, elapsedMs) {
     const u = lastUsage;
+    const procName = String(process.title || '').replace(/\s+/g, ' ').slice(0, 32);
     console.error(TAG + ' build=1 spike=+' + mb(deltaExternal) + ' in ' + (elapsedMs / 1000).toFixed(1) + 's' +
+      ' pid=' + process.pid + (procName ? ' proc=' + procName : '') +
       ' rss=' + mb(u.rss) + ' heapUsed=' + mb(u.heapUsed) + ' heapTotal=' + mb(u.heapTotal) +
       ' external=' + mb(u.external) + ' arrayBuffers=' + mb(u.arrayBuffers));
     if (sites.size > 0) {

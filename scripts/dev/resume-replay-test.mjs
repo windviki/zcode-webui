@@ -48,9 +48,11 @@ const path = require('path');
     try {
       if (p[0] !== 4) return null;
       const [alen, o] = readVQL(p, 1);
-      if (alen !== 4) return null;
+      if (alen < 2) return null;
       if (p[o] !== 6) return null; const [type, o1] = readVQL(p, o + 1);
       if (p[o1] !== 6) return null; const [id, o2] = readVQL(p, o1 + 1);
+      if (alen === 2) return [type, id, '', ''];
+      if (alen !== 4) return null;
       if (p[o2] !== 1) return null; const [channel, o3] = readStr(p, o2 + 1);
       if (p[o3] !== 1) return null; const [method] = readStr(p, o3 + 1);
       return [type, id, channel, method];
@@ -68,7 +70,16 @@ const path = require('path');
       const payload = buf.subarray(13, 13 + len);
       buf = buf.subarray(13 + len);
       const hdr = readHdr(payload);
-      if (!hdr || hdr[0] !== 100) continue;
+      if (!hdr) continue;
+      if (hdr[0] === 101 || hdr[0] === 103) {
+        process.stderr.write('[fake-host] rx-ctrl type=' + hdr[0] + ' id=' + hdr[1] + '\\n');
+        continue;
+      }
+      if (hdr[0] === 102) {
+        process.stderr.write('[fake-host] rx-listen id=' + hdr[1] + '\\n');
+        continue;
+      }
+      if (hdr[0] !== 100) continue;
       if (hdr[3] === 'hold' || hdr[3] === 'holdbig') { held.push(hdr); continue; }
       if (hdr[3] === 'go') {
         for (const c of held) {
@@ -169,6 +180,9 @@ function wsClient(base, { cookie, wsToken }, tab, resume) {
       sendCall(id, method) {
         ws.send(Buffer.concat([encodeRpcHeader([100, id, 'zwebui-test', method]), Buffer.from([0])]), { binary: true });
       },
+      sendListen(id, method) {
+        ws.send(Buffer.concat([encodeRpcHeader([102, id, 'zwebui-test', method]), Buffer.from([0])]), { binary: true });
+      },
       portReady() { ws.send('{"kind":"zcode-webui-port-ready"}'); },
       close() { try { ws.close(); } catch (_e) { /* ignore */ } },
     };
@@ -226,10 +240,10 @@ async function relayClient(base, id, tab, resume) {
   return client;
 }
 
-let sandbox = null, server = null, sandbox2 = null, server2 = null, sandbox3 = null, server3 = null, sandbox4 = null, server4 = null;
+let sandbox = null, server = null, sandbox2 = null, server2 = null, sandbox3 = null, server3 = null, sandbox4 = null, server4 = null, sandbox5 = null, server5 = null;
 function cleanup() {
-  for (const s of [server, server2, server3, server4]) { try { if (s && s.exitCode === null) s.kill('SIGKILL'); } catch (_e) { /* ignore */ } }
-  for (const s of [sandbox, sandbox2, sandbox3, sandbox4]) { try { if (s) rmSync(s, { recursive: true, force: true }); } catch (_e) { /* ignore */ } }
+  for (const s of [server, server2, server3, server4, server5]) { try { if (s && s.exitCode === null) s.kill('SIGKILL'); } catch (_e) { /* ignore */ } }
+  for (const s of [sandbox, sandbox2, sandbox3, sandbox4, sandbox5]) { try { if (s) rmSync(s, { recursive: true, force: true }); } catch (_e) { /* ignore */ } }
 }
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(130));
@@ -573,6 +587,87 @@ try {
 
   await relay2.close();
   try { d1.close(); } catch (_e) { /* ignore */ }
+
+  // ============================== Part E ==============================
+  // Per-tab parked-era retirement, closing beacon, superseded-view race, and
+  // PromiseCancel (101) / EventDispose (103) propagation to the host.
+  sandbox5 = await makeSandbox('/tmp/zwebui-era.XXXXXX');
+  mkdirSync(path.join(sandbox5, 'zcode/server'), { recursive: true });
+  symlinkSync(process.execPath, path.join(sandbox5, 'zcode/server/node'));
+  writeFileSync(path.join(sandbox5, 'zcode/server/zcode-server.cjs'), FAKE_HOST);
+
+  const port5 = 4200 + Math.floor(Math.random() * 200);
+  const base5 = 'http://127.0.0.1:' + port5 + '/';
+  server5 = startServer(sandbox5, port5, {
+    ZCODE_WEBUI_RESUME_PARK_MS: '600',
+    ZCODE_WEBUI_PRESENCE_LEASE_MS: '60000',
+    ZCODE_WEBUI_DETACHED_TTL_MS: '60000',
+    ZCODE_WEBUI_FRAME_QUIET_MS: '60000',
+  });
+  check('E: sandbox server up (per-tab era/mux hygiene)', await waitHealth(base5));
+  const id5 = await identity(base5);
+  const postPresence5 = (tab, closing) => fetch(base5 + 'api/presence', {
+    method: 'POST',
+    headers: { cookie: id5.cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ tab, state: 'visible', closing: !!closing }),
+  }).then((r) => r.json());
+
+  // Tab E1 stays open with an active presence lease (simulating an open desktop tab)
+  const e1 = await wsClient(base5, id5, 'tab-E1', false);
+  await sleep(300);
+  await postPresence5('tab-E1', false);
+
+  // Tab E2 opens, subscribes to an event (102), sends closing=true, and disconnects:
+  // it must be retired immediately (not pinned by E1's lease) and emit EventDispose (103).
+  const e2 = await wsClient(base5, id5, 'tab-E2', false);
+  e2.portReady();
+  await sleep(200);
+  e2.sendListen(1, 'onUpdate');
+  e2.sendCall(2, 'hold');
+  await sleep(200);
+  await postPresence5('tab-E2', true);
+  e2.close();
+  await sleep(300);
+  const hAfterClose = await (await fetch(base5 + 'api/health')).json();
+  check('E: closing beacon retires dead tab immediately while another viewer is open',
+    hAfterClose.sessions.parkedEras === 0 && hAfterClose.sessions.views === 1,
+    JSON.stringify(hAfterClose.sessions));
+  check('E: EventDispose (103) forwarded to host for retired tab',
+    server5.log.some((l) => l.includes('rx-ctrl type=103')),
+    server5.log.filter((l) => l.includes('rx-ctrl')).slice(-4).join(' | '));
+  check('E: PromiseCancel (101) forwarded to host for abandoned call',
+    server5.log.some((l) => l.includes('rx-ctrl type=101')),
+    server5.log.filter((l) => l.includes('rx-ctrl')).slice(-4).join(' | '));
+
+  // Tab E3 disconnects WITHOUT closing beacon and WITHOUT its own presence lease.
+  // Even though E1 holds a fresh 60s lease, E3 must still be retired after RESUME_PARK_MS!
+  const e3 = await wsClient(base5, id5, 'tab-E3', false);
+  e3.portReady();
+  await sleep(200);
+  e3.sendListen(1, 'onGhost');
+  await sleep(150);
+  e3.close();
+  await sleep(1600);
+  const hAfterSweep = await (await fetch(base5 + 'api/health')).json();
+  check('E: dead tab without own lease is retired despite another tab holding a fresh lease',
+    hAfterSweep.sessions.parkedEras === 0 && server5.log.some((l) => l.includes('parked era retired tab=tab-E3')),
+    JSON.stringify(hAfterSweep.sessions));
+
+  // Superseded-view race: E4 opens a second WS (resume=1) BEFORE the first WS closes.
+  // The server must close the first WS immediately and keep exactly one live view for E4.
+  const e4a = await wsClient(base5, id5, 'tab-E4', false);
+  e4a.portReady();
+  await sleep(200);
+  const e4b = await wsClient(base5, id5, 'tab-E4', true);
+  await Promise.race([e4a.closed, sleep(2000)]);
+  check('E: superseded WS closed immediately by server on racing reconnect', e4a.ws.readyState >= 2, 'readyState=' + e4a.ws.readyState);
+  const hSup = await (await fetch(base5 + 'api/health')).json();
+  check('E: racing reconnect keeps clean view count (E1 + E4)',
+    hSup.sessions.views === 2, JSON.stringify(hSup.sessions));
+
+  e4b.close();
+  e1.close();
+  await sleep(150);
 
 } catch (e) {
   console.log('FAIL  ' + (e && e.message ? e.message : e));

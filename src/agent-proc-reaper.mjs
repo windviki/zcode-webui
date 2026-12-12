@@ -1,110 +1,202 @@
 // Idle "agent CLI" reaper — the shim-side answer to a vendor leak.
 //
-// What leaks: every page load makes the official host spawn a batch of agent
-// app-servers (`zcode-cli`, 200-450MB each; observed 7 of them / ~1.8GB for one
-// page load on 2026-11-16). The host only closes them through the desktop
-// transport's dispose (stdin EOF, see the vendor's zcodeStdioTransport.ts),
-// which a web session never triggers: after the page is gone they sit at 0 CPU
-// for hours. Two days of mobile reloads accumulated 17 of them (~985MB RSS plus
-// swap) and pushed this 15GB box into permanent swap thrash — which is what made
-// the UI time out on its startup handshake.
+// What leaks: in ZCode 4.x the official host spawns one persistent `zcode-cli`
+// app-server per workspace (300-550MB each, depth 1 under `zcode-host`) with no
+// `idleTimeoutMs` on the main workspace lane. Once a turn runs, `zcode-cli`
+// also spawns 6-7 MCP servers (~1.25GB per workspace). Visiting 7 workspaces
+// over a day leaves ~5.3GB of idle `zcode-cli` + MCP children resident/swapped
+// for the entire lifetime of `zcode-host`.
 //
-// What we can safely do from the outside: terminate the *idle* grandchildren of
-// a host we are no longer serving a page for. The host keeps its direct children
-// (the base attachment runtimes); it respawns a per-attachment runtime on the
-// next page connect (verified: a reload after a reap spawns a fresh set and the
-// UI works).
+// What we can safely do from the outside: terminate *verifiably idle* `zcode-cli`
+// processes under `zcode-host`. Verified in official 4.2 `chunk-CT5CTCKE.js`:
+// each `zcode-cli` runs in its own process group (`PGID === PID`); when it exits
+// from SIGTERM, `zcode-host` cleanly removes it from `processesByWorkspaceKey`,
+// cleans up any remaining process-group children (MCPs), and respawns a fresh
+// `zcode-cli` on demand when that workspace is used again.
 //
-// Safety rules (all must hold for a pid):
-//   * descendant of the host, depth >= minDepth (never the host, never depth-1)
-//   * comm is exactly "zcode-cli" (never a tool/subagent shell — bash, python,
-//     node, zcode-node-repl — those may be a live tool call)
+// Safety rules (ALL must hold for a candidate pid):
+//   * descendant of a host root, depth >= minDepth (default 1; NEVER depth 0 = host)
+//   * comm is in commAllow (exact "zcode-cli" only — never shells/tools/MCPs directly)
+//   * not in protectedPids, and its cwd (if known) is not in protectedWorkspaces
 //   * alive longer than minAgeMs
-//   * CPU ticks unchanged for the whole idle window (state kept across ticks)
-//   * its entire subtree is idle too (a busy child means an active turn)
-//   * the caller already filtered roots to hosts with no attached view and the
-//     global busy guard said "nothing is running" (frames, tasks index, CLI DB
-//     writes, in-flight model request, tree CPU probe)
+//   * CPU rate below maxIdleCpuPct for the whole idle window (4.2's 60s
+//     memory_sample timer burns ~1-2 jiffies/min = ~0.02% CPU, which broke the
+//     old strict `cpu === prev.cpu` check; real turns burn far more)
+//   * its entire subtree is idle too AND contains NO non-MCP child processes
+//     (any bash/zsh/sh/python/node/sleep tool child protects the `zcode-cli`
+//     unconditionally, even at 0 CPU)
 //
 // Env (server side): ZCODE_WEBUI_PROC_REAPER=off|dry-run|on (default on),
-// ZCODE_WEBUI_PROC_REAPER_MIN_AGE_MS (5min), _IDLE_MS (10min), _MAX_PER_TICK (8),
-// ZCODE_WEBUI_PROC_REAPER_MIN_DEPTH (2).
+// ZCODE_WEBUI_PROC_REAPER_MIN_AGE_MS (5min), _IDLE_MS (10min detached),
+// _ATTACHED_IDLE_MS (20min while views attached; 0 disables attached reaping),
+// _MAX_PER_TICK (8), _MIN_DEPTH (1), _MAX_IDLE_CPU_PCT (0.25).
 
 const DEFAULTS = {
-  minDepth: 2,
+  minDepth: 1,
   minAgeMs: 5 * 60 * 1000,
   idleMs: 10 * 60 * 1000,
+  attachedIdleMs: 20 * 60 * 1000,
   maxPerTick: 8,
   // exact comm allowlist: the vendor's agent app-server only. `zcode-node-repl`
-  // is a tool runtime the agent talks to during a turn — same size class, but
-  // killing it can break a live tool call, so it needs its own evidence first.
+  // is a tool/MCP runtime; we never kill it directly — reaping its idle parent
+  // `zcode-cli` lets zcode-cli / zcode-host shut down its MCP pool cleanly.
   commAllow: ['zcode-cli'],
+  // Official/known MCP server children that an idle zcode-cli may legitimately
+  // keep open. ANY descendant outside this set (e.g. zsh, bash, sh, python,
+  // sleep, node tool, subagent) is treated as an active tool/job and protects
+  // the parent zcode-cli unconditionally.
+  mcpCommPrefixes: ['zcode-mcp-', 'zcode-node-repl'],
+  mcpCmdlinePattern: /(?:^|[\s/\\_-])mcp(?:[\s]|$)/i,
+  // Require non-MCP child check by default (can be disabled in tests if needed)
+  protectNonMcpChildren: true,
+  // Idle CPU rate threshold (% of one CPU core). 0.25% = 15 jiffies/min at
+  // USER_HZ=100, comfortably above 4.2's ~1-3 jiffies/min memory_sample timer
+  // and well below active LLM/tool execution. Set 0 for strict zero-tick mode.
+  maxIdleCpuPct: 0.25,
   cpuHz: 100,   // USER_HZ on x86_64/arm64 Linux
 };
+
+export function isKnownMcpChild(proc, cfg = DEFAULTS) {
+  if (!proc) return false;
+  const comm = String(proc.comm || '');
+  const prefixes = cfg.mcpCommPrefixes || DEFAULTS.mcpCommPrefixes;
+  for (const pfx of prefixes) {
+    if (comm.startsWith(pfx)) return true;
+  }
+  const cmdline = typeof proc.cmdline === 'string' ? proc.cmdline : '';
+  if (cmdline && cfg.mcpCmdlinePattern && cfg.mcpCmdlinePattern.test(cmdline)) {
+    return true;
+  }
+  return false;
+}
 
 export function createAgentProcReaper(options = {}) {
   // undefined must NOT override a default (an env var that is unset would
   // otherwise erase minDepth and let the reaper consider the host itself).
   const cfg = { ...DEFAULTS };
   for (const [k, v] of Object.entries(options)) if (v !== undefined && v !== null) cfg[k] = v;
-  // hard safety invariants, not configurable: never the host (depth 0) and never
-  // its direct attachment runtimes (depth 1), at least one reap per tick cap.
-  cfg.minDepth = Math.max(2, Number(cfg.minDepth) || DEFAULTS.minDepth);
+  // hard safety invariants: NEVER depth 0 (the host itself); at least 1 per tick.
+  cfg.minDepth = Math.max(1, Number(cfg.minDepth) || DEFAULTS.minDepth);
   cfg.maxPerTick = Math.max(1, Number(cfg.maxPerTick) || DEFAULTS.maxPerTick);
   cfg.minAgeMs = Math.max(0, Number(cfg.minAgeMs) || DEFAULTS.minAgeMs);
   cfg.idleMs = Math.max(1000, Number(cfg.idleMs) || DEFAULTS.idleMs);
-  // pid -> { cpu, seenAt, firstAt } ; pruned every tick so a recycled pid is not
-  // judged on another process's history
+  cfg.attachedIdleMs = Number.isFinite(Number(cfg.attachedIdleMs))
+    ? (Number(cfg.attachedIdleMs) <= 0 ? 0 : Math.max(1000, Number(cfg.attachedIdleMs)))
+    : DEFAULTS.attachedIdleMs;
+  cfg.maxIdleCpuPct = Number.isFinite(Number(cfg.maxIdleCpuPct)) && Number(cfg.maxIdleCpuPct) >= 0
+    ? Number(cfg.maxIdleCpuPct)
+    : DEFAULTS.maxIdleCpuPct;
+
+  // pid -> { cpu, start, seenAt, firstAt, lastChangeAt, idleBaseCpu, lastReapedAt }
+  // pruned every tick and reset on start-time mismatch so a recycled pid is
+  // never judged on another process's history.
   const state = new Map();
-  const stats = { ticks: 0, reaped: 0, lastReapedAt: 0, lastPids: [], lastCandidates: 0 };
-  const history = [];   // [{at, pids, verdict}] for /api/health + logs
+  const stats = {
+    ticks: 0, reaped: 0, lastReapedAt: 0, lastPids: [],
+    lastCandidates: 0, lastProtected: 0, lastReason: '',
+  };
+  const history = [];   // [{at, pids, candidates, reason}] for /api/health + logs
 
   function prune(live, now) {
     for (const [pid, s] of state) {
       if (!live.has(pid)) { state.delete(pid); continue; }
       // a pid that has been invisible for > 3x idle window is stale bookkeeping
-      if (now - s.seenAt > cfg.idleMs * 3) state.delete(pid);
+      const windowRef = Math.max(cfg.idleMs, cfg.attachedIdleMs || cfg.idleMs);
+      if (now - s.seenAt > windowRef * 3) state.delete(pid);
     }
   }
 
-  // Build parent->children and BFS from the roots. Returns Map(pid -> depth).
-  function depths(snapshot, roots) {
+  // Build parent->children and BFS from the roots. Returns Map(pid -> { depth, root }).
+  function walkRoots(snapshot, roots) {
     const kids = new Map();
     for (const [pid, p] of snapshot) {
       if (!kids.has(p.ppid)) kids.set(p.ppid, []);
       kids.get(p.ppid).push(pid);
     }
-    const depth = new Map();
+    const info = new Map();
     const queue = [];
     for (const r of roots) {
       if (!snapshot.has(r)) continue;      // host already gone
-      depth.set(r, 0);
+      info.set(r, { depth: 0, root: r });
       queue.push(r);
     }
     while (queue.length) {
       const pid = queue.shift();
-      const d = depth.get(pid);
+      const cur = info.get(pid);
       for (const c of kids.get(pid) || []) {
-        if (depth.has(c)) continue;
-        depth.set(c, d + 1);
+        if (info.has(c)) continue;
+        info.set(c, { depth: cur.depth + 1, root: cur.root });
         queue.push(c);
       }
     }
-    return depth;
+    return { info, kids };
   }
 
-  // A subtree is idle only when every descendant also held its CPU ticks for
-  // the whole idle window (lastChangeAt is when that pid last burned CPU).
-  function subtreeIdle(snapshot, pid, now, kidsIndex) {
+  // Update CPU idle tracking for one live process. A tiny periodic heartbeat
+  // (<= maxIdleCpuPct of a core, e.g. 4.2's 60s memory_sample timer) does NOT
+  // reset lastChangeAt; sustained or bursty CPU above the threshold DOES.
+  function updateProcState(pid, p, now) {
+    const prev = state.get(pid);
+    const start = p.start || 0;
+    if (!prev || (prev.start && start && prev.start !== start) || p.cpu < prev.cpu) {
+      state.set(pid, {
+        cpu: p.cpu, start, seenAt: now, firstAt: now,
+        lastChangeAt: now, idleBaseCpu: p.cpu, lastReapedAt: 0,
+      });
+      return;
+    }
+    const deltaCpu = p.cpu - prev.cpu;
+    const dtSec = Math.max(0, (now - prev.seenAt) / 1000);
+    let busy = false;
+    if (deltaCpu > 0) {
+      if (cfg.maxIdleCpuPct <= 0) {
+        busy = true;
+      } else {
+        // Per-tick allowance + cumulative window allowance so a slow drip just
+        // under the per-tick floor cannot mask continuous moderate work.
+        const maxTickJiffies = dtSec > 0
+          ? Math.max(2, (dtSec * cfg.cpuHz * cfg.maxIdleCpuPct) / 100)
+          : 0;
+        const winSec = Math.max(1, (now - prev.lastChangeAt) / 1000);
+        const maxWinJiffies = Math.max(2, (winSec * cfg.cpuHz * cfg.maxIdleCpuPct) / 100) + 2;
+        const winDelta = p.cpu - prev.idleBaseCpu;
+        if (deltaCpu > maxTickJiffies || winDelta > maxWinJiffies) {
+          busy = true;
+        }
+      }
+    }
+    prev.cpu = p.cpu;
+    prev.seenAt = now;
+    if (busy) {
+      prev.lastChangeAt = now;
+      prev.idleBaseCpu = p.cpu;
+    }
+  }
+
+  // A subtree is safe & idle only when:
+  //   1) every descendant is known, observed for the idle window, and CPU-idle
+  //      for the full effectiveIdleMs;
+  //   2) every child/descendant (other than the candidate zcode-cli itself) is
+  //      a known idle MCP server (unless protectNonMcpChildren is false) AND
+  //      is not in protectedPids AND is not freshly spawned.
+  function subtreeIdle(snapshot, pid, now, kidsIndex, effectiveIdleMs, uptimeSec, protectedPids) {
     const stack = [pid];
     let seen = 0;
     while (stack.length) {
       const cur = stack.pop();
+      if (protectedPids && protectedPids.has(cur)) return false;
       const s = state.get(cur);
       const snap = snapshot.get(cur);
       if (!snap || !s) return false;                     // unknown process: be conservative
-      if (s.cpu !== snap.cpu) return false;              // burned CPU between ticks
-      if (now - s.lastChangeAt < cfg.idleMs) return false;
+      if (now - s.firstAt < effectiveIdleMs) return false;
+      if (now - s.lastChangeAt < effectiveIdleMs) return false;
+      if (cur !== pid) {
+        if (cfg.protectNonMcpChildren && !isKnownMcpChild(snap, cfg)) {
+          return false;                                  // active tool shell / job / subagent
+        }
+        const kidAgeMs = uptimeSec > 0 && snap.start > 0 ? (uptimeSec - snap.start / cfg.cpuHz) * 1000 : Infinity;
+        if (!(kidAgeMs >= cfg.minAgeMs)) return false;   // freshly spawned descendant
+      }
       seen++;
       if (seen > 512) return false;                      // absurd subtree: refuse
       for (const c of kidsIndex.get(cur) || []) stack.push(c);
@@ -112,48 +204,60 @@ export function createAgentProcReaper(options = {}) {
     return true;
   }
 
-  function tick({ snapshot, roots, uptimeSec, now = Date.now(), dryRun = false, kill = null } = {}) {
+  function tick({
+    snapshot,
+    roots,
+    rootIdleMs = null,
+    protectedPids = null,
+    protectedWorkspaces = null,
+    uptimeSec,
+    now = Date.now(),
+    dryRun = false,
+    kill = null,
+  } = {}) {
     stats.ticks++;
     if (!snapshot || snapshot.size === 0 || !Array.isArray(roots) || roots.length === 0) {
-      return { pids: [], candidates: 0, reason: 'no-roots' };
+      stats.lastReason = 'no-roots';
+      return { pids: [], candidates: 0, protectedCount: 0, reason: 'no-roots' };
     }
     prune(snapshot, now);
 
-    // remember this sample for every live pid (cheap: one Map write each).
-    // lastChangeAt — not seenAt — is what the idle window is measured against:
-    // a process that keeps burning CPU never becomes idle no matter how long we
-    // watch it.
-    const live = new Set();
     for (const [pid, p] of snapshot) {
-      live.add(pid);
-      const prev = state.get(pid);
-      if (!prev) state.set(pid, { cpu: p.cpu, seenAt: now, firstAt: now, lastChangeAt: now });
-      else if (prev.cpu !== p.cpu) { prev.cpu = p.cpu; prev.seenAt = now; prev.lastChangeAt = now; }
-      else prev.seenAt = now;
+      updateProcState(pid, p, now);
     }
 
-    const depth = depths(snapshot, roots);
-    const kidsIndex = new Map();
-    for (const [pid, p] of snapshot) {
-      if (!kidsIndex.has(p.ppid)) kidsIndex.set(p.ppid, []);
-      kidsIndex.get(p.ppid).push(pid);
-    }
-
+    const { info, kids: kidsIndex } = walkRoots(snapshot, roots);
     const candidates = [];
-    for (const [pid, d] of depth) {
+    let protectedCount = 0;
+
+    for (const [pid, meta] of info) {
+      const d = meta.depth;
       if (d < cfg.minDepth) continue;
       const p = snapshot.get(pid);
       if (!p) continue;
       if (!cfg.commAllow.includes(String(p.comm || ''))) continue;
-      const ageMs = uptimeSec > 0 ? (uptimeSec - p.start / cfg.cpuHz) * 1000 : Infinity;
+
+      const rootWindow = rootIdleMs && rootIdleMs.has(meta.root)
+        ? rootIdleMs.get(meta.root)
+        : cfg.idleMs;
+      if (!(rootWindow > 0)) { protectedCount++; continue; }
+
+      if (protectedPids && protectedPids.has(pid)) { protectedCount++; continue; }
+      if (protectedWorkspaces && p.cwd && protectedWorkspaces.has(p.cwd)) { protectedCount++; continue; }
+
+      const ageMs = uptimeSec > 0 && p.start > 0 ? (uptimeSec - p.start / cfg.cpuHz) * 1000 : Infinity;
       if (!(ageMs >= cfg.minAgeMs)) continue;
       const s = state.get(pid);
       if (!s) continue;
-      if (now - s.firstAt < cfg.idleMs) continue;      // not observed long enough
-      if (now - s.lastChangeAt < cfg.idleMs) continue; // burned CPU inside the window
+      if (s.lastReapedAt && now - s.lastReapedAt < 30000) continue; // already signaled recently
+      if (now - s.firstAt < rootWindow) continue;      // not observed long enough
+      if (now - s.lastChangeAt < rootWindow) continue; // burned CPU inside the window
       if (now - s.seenAt > 2000) continue;             // vanished this tick
-      if (!subtreeIdle(snapshot, pid, now, kidsIndex)) continue;
-      candidates.push({ pid, depth: d, ageMs: Math.round(ageMs), cpu: p.cpu });
+      if (!subtreeIdle(snapshot, pid, now, kidsIndex, rootWindow, uptimeSec, protectedPids)) {
+        protectedCount++;
+        continue;
+      }
+      candidates.push({ pid, depth: d, ageMs: Math.round(ageMs), cpu: p.cpu, cwd: p.cwd || '' });
     }
 
     // shallowest first, and never both a node and its descendant
@@ -175,25 +279,32 @@ export function createAgentProcReaper(options = {}) {
     }
 
     stats.lastCandidates = candidates.length;
-    if (picked.length === 0) return { pids: [], candidates: 0, reason: 'nothing-idle' };
+    stats.lastProtected = protectedCount;
+    if (picked.length === 0) {
+      stats.lastReason = 'nothing-idle';
+      return { pids: [], candidates: 0, protectedCount, reason: 'nothing-idle' };
+    }
 
     const pids = picked.map((c) => c.pid);
     stats.lastPids = pids;
-    history.push({ at: now, pids: pids.slice(0, cfg.maxPerTick), candidates: candidates.length });
+    stats.lastReason = dryRun ? 'dry-run' : 'reaped';
+    history.push({ at: now, pids: pids.slice(0, cfg.maxPerTick), candidates: candidates.length, protectedCount });
     if (history.length > 20) history.shift();
-    if (dryRun) return { pids: [], candidates: candidates.length, wouldReap: pids, dryRun: true };
+    if (dryRun) return { pids: [], candidates: candidates.length, protectedCount, wouldReap: pids, picked, dryRun: true };
 
     let reaped = 0;
     for (const pid of pids) {
       try {
         if (kill) kill(pid, 'SIGTERM');
         else process.kill(pid, 'SIGTERM');
+        const st = state.get(pid);
+        if (st) st.lastReapedAt = now;
         reaped++;
       } catch (_e) { /* already gone */ }
     }
     stats.reaped += reaped;
     if (reaped > 0) stats.lastReapedAt = now;
-    return { pids, candidates: candidates.length, reaped };
+    return { pids, picked, candidates: candidates.length, protectedCount, reaped };
   }
 
   return {

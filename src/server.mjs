@@ -7,7 +7,7 @@
 // ZCODE_WEBUI_OAUTH_PROXY, ZCODE_SERVER_RUNTIME_ROOT.
 
 import http from 'node:http';
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { rpcLogLine, decodeRpcHeader, rewriteRpcId, encodeRpcHeader } from './rpclog.mjs';
 import { interceptPinRpc, pinAckFor, errorAckFor } from './pin.mjs';
 import { buildSetModeCall, normalizeBoostMode, scanCommandSessionId, scanTopicSessionId, INJECTED_ID_BASE } from './mode-boost.mjs';
-import { createHostPipe, detectRuntimeLayout, resolveServerRoot, ensureCliProviderConfig } from './host.mjs';
+import { createHostPipe, detectRuntimeLayout, resolveServerRoot, ensureCliProviderConfig, normalizeDeviceId } from './host.mjs';
 import { LATEST_PAGE_URLS, parseVersionsFromPage, currentRendererVersion, currentServerAppVersion } from './upgrade.mjs';
 import { startLogin, stopLogin, loginState, credentialsPath } from './login.mjs';
 import { resolvePaths } from './dirs.mjs';
@@ -248,6 +248,11 @@ const BRIDGE_MAX_BODY_BYTES = Math.max(1, Number(process.env.ZCODE_WEBUI_BRIDGE_
 // minute, so the default now tolerates two misses (~60–90s) before detaching.
 const WS_PING_MS = Math.max(5000, Number(process.env.ZCODE_WEBUI_WS_PING_MS) || 30000);
 const WS_PING_MAX_MISS = Math.max(1, Number(process.env.ZCODE_WEBUI_WS_PING_MAX_MISS) || 2);
+// Backpressure cap for stalled/half-open client WebSockets: before keepalive
+// detects a dead mobile socket (60-90s), a 500fps stream can otherwise queue
+// 100+ MB inside ws.bufferedAmount. Terminate the stalled socket so the view
+// parks cleanly with bounded resumeBuf instead of ballooning server memory.
+const WS_MAX_BUFFERED_BYTES = Math.max(1, Number(process.env.ZCODE_WEBUI_WS_MAX_BUFFERED_MB) || 16) * 1024 * 1024;
 
 // Offline-gap replay: while a tab's renderer era is parked (socket gone, page
 // still alive in the background), downstream frames destined to it — task-list
@@ -270,7 +275,9 @@ const RESUME_PARK_MS = Number(process.env.ZCODE_WEBUI_RESUME_PARK_MS) === 0
   ? 0
   : Math.max(1000, Number(process.env.ZCODE_WEBUI_RESUME_PARK_MS) || 10 * 60 * 1000);
 const RESUME_BUF_MAX_BYTES = Math.max(1, Number(process.env.ZCODE_WEBUI_RESUME_BUF_MAX_MB) || 32) * 1024 * 1024;
-const RESUME_BUF_MAX_FRAMES = Math.max(16, Number(process.env.ZCODE_WEBUI_RESUME_BUF_MAX_FRAMES) || 4096);
+// Sized to match bootstrap.js's 8192 pre-ready frame cap so a ~20s mobile
+// app-switch during a 400fps streaming turn replays cleanly without overflow.
+const RESUME_BUF_MAX_FRAMES = Math.max(16, Number(process.env.ZCODE_WEBUI_RESUME_BUF_MAX_FRAMES) || 8192);
 
 function zcodeHome() {
   return process.env.ZCODE_HOME || path.join(os.homedir(), '.zcode');
@@ -307,34 +314,37 @@ async function hasRunningTask(dbPath) {
 // Official CLI activity DB: rows are appended throughout a turn (model steps,
 // tool calls, persisted messages). A turn that is waiting on a slow model call
 // may go quiet for many minutes, but every completed step still touches this DB.
-let cliDbWarningShown = false;
+//
+// Use statSync on db.sqlite + db.sqlite-wal instead of opening SQLite and
+// scanning unindexed tables (db.sqlite grows to 2.5GB+ — full-table scans on
+// message/part/session_entry every 5s caused 4+ TB read I/O and 30-45s event-
+// loop stalls). In WAL mode every write updates db.sqlite-wal mtimeMs (and
+// checkpoints update db.sqlite mtimeMs); ignore 0-byte WAL files and never
+// stat -shm (which read-only opens can touch).
+const DEBUG_RPC = process.env.ZCODE_WEBUI_DEBUG_RPC === '1';
 const cliWriteCache = { at: 0, value: 0 };
-async function latestAgentWriteAt() {
+function latestAgentWriteAtSync() {
   const now = Date.now();
   if (now - cliWriteCache.at < 2000) return cliWriteCache.value;
   cliWriteCache.at = now;
   const dbPath = cliDatabasePath();
-  if (!existsSync(dbPath)) { cliWriteCache.value = 0; return 0; }
+  let latest = 0;
   try {
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const row = db.prepare(
-        "SELECT MAX(t) AS t FROM (" +
-        "SELECT MAX(time_updated) AS t FROM message " +
-        "UNION ALL SELECT MAX(time_updated) FROM part " +
-        "UNION ALL SELECT MAX(time_updated) FROM session_entry)"
-      ).get();
-      cliWriteCache.value = Number(row && row.t) || 0;
-      return cliWriteCache.value;
-    } finally { db.close(); }
-  } catch (e) {
-    if (!cliDbWarningShown) {
-      cliDbWarningShown = true;
-      console.error('[zcode-webui] auto-reap: cannot read CLI activity db (' + ((e && e.message) || e) + '); DB signal disabled');
-    }
-    return cliWriteCache.value;
+    const st = statSync(dbPath);
+    if (st.mtimeMs > latest) latest = Math.floor(st.mtimeMs);
+  } catch (_e) {
+    cliWriteCache.value = 0;
+    return 0;
   }
+  try {
+    const wal = statSync(dbPath + '-wal');
+    if (wal.size > 0 && wal.mtimeMs > latest) latest = Math.floor(wal.mtimeMs);
+  } catch (_e) { /* no WAL file (non-WAL mode or checkpointed) */ }
+  cliWriteCache.value = latest;
+  return latest;
+}
+async function latestAgentWriteAt() {
+  return latestAgentWriteAtSync();
 }
 
 // In-flight model requests are the one activity signal the DB and CPU probe can
@@ -396,36 +406,60 @@ function scanModelRequestLog() {
     for (const [k, v] of modelLogState.active) if (now - v.at > MODEL_REQUEST_ACTIVE_MS) modelLogState.active.delete(k);
     return;
   }
-  let chunk = readFileSlice(file, modelLogState.offset, size);
+  const MAX_SCAN_BYTES = 8 * 1024 * 1024;
+  if (size - modelLogState.offset > MAX_SCAN_BYTES) {
+    modelLogState.offset = size - MAX_SCAN_BYTES;
+  }
   const startOffset = modelLogState.offset;
+  const chunk = readFileSlice(file, startOffset, size);
   modelLogState.offset = size;
+  let pos = 0;
   if (startOffset > 0 && chunk.length > 0 && chunk.charCodeAt(0) !== 0x7b /* '{' */) {
     const nl = chunk.indexOf('\n');
     if (nl < 0) return;
-    chunk = chunk.slice(nl + 1);
+    pos = nl + 1;
   }
-  const lines = chunk.split('\n');
-  if (lines.length > 0 && lines[lines.length - 1] !== '') {
-    // trailing partial line: leave it for the next scan
-    const partial = lines.pop();
+  // Trailing partial line: leave it for the next scan
+  const lastNl = chunk.lastIndexOf('\n');
+  let end = chunk.length;
+  if (lastNl < pos) {
+    modelLogState.offset = startOffset + Buffer.byteLength(chunk.slice(0, pos), 'utf8');
+    end = pos;
+  } else if (lastNl < chunk.length - 1) {
+    const partial = chunk.slice(lastNl + 1);
     modelLogState.offset = size - Buffer.byteLength(partial, 'utf8');
+    end = lastNl + 1;
   }
-  for (const line of lines) {
-    if (!line || line.charCodeAt(0) !== 0x7b) continue;
-    let o;
-    try { o = JSON.parse(line); } catch (_e) { continue; }
-    const ev = o.event;
-    if (ev === 'model.request.started') {
-      const key = modelLogKey(o);
-      if (key) modelLogState.active.set(key, { at: Date.parse(o.timestamp) || now, turnId: o.turnId || '', sessionId: o.sessionId || '' });
-    } else if (ev === 'model.request.completed' || ev === 'model.request.failed' || ev === 'model.sdk.stream.failed') {
-      const key = modelLogKey(o);
-      if (key) modelLogState.active.delete(key);
-    } else if (ev === 'turn.completed' || ev === 'turn.failed') {
-      for (const [k, v] of modelLogState.active) if (v.turnId && v.turnId === o.turnId) modelLogState.active.delete(k);
-    } else if (ev === 'zcode_protocol.shutdown.completed') {
-      for (const [k, v] of modelLogState.active) if (v.sessionId && v.sessionId === o.sessionId) modelLogState.active.delete(k);
+  while (pos < end) {
+    const nl = chunk.indexOf('\n', pos);
+    const lineEnd = (nl < 0 || nl >= end) ? end : nl;
+    const len = lineEnd - pos;
+    if (len > 2 && chunk.charCodeAt(pos) === 0x7b) {
+      const line = chunk.slice(pos, lineEnd);
+      // Fast substring prefilter: >98% of CLI jsonl lines are unrelated events,
+      // so skip JSON.parse unless one of our tracked event names is present.
+      if (line.includes('model.request.') || line.includes('model.sdk.stream.failed') ||
+          line.includes('turn.completed') || line.includes('turn.failed') ||
+          line.includes('zcode_protocol.shutdown.completed')) {
+        let o;
+        try { o = JSON.parse(line); } catch (_e) { o = null; }
+        if (o) {
+          const ev = o.event;
+          if (ev === 'model.request.started') {
+            const key = modelLogKey(o);
+            if (key) modelLogState.active.set(key, { at: Date.parse(o.timestamp) || now, turnId: o.turnId || '', sessionId: o.sessionId || '' });
+          } else if (ev === 'model.request.completed' || ev === 'model.request.failed' || ev === 'model.sdk.stream.failed') {
+            const key = modelLogKey(o);
+            if (key) modelLogState.active.delete(key);
+          } else if (ev === 'turn.completed' || ev === 'turn.failed') {
+            for (const [k, v] of modelLogState.active) if (v.turnId && v.turnId === o.turnId) modelLogState.active.delete(k);
+          } else if (ev === 'zcode_protocol.shutdown.completed') {
+            for (const [k, v] of modelLogState.active) if (v.sessionId && v.sessionId === o.sessionId) modelLogState.active.delete(k);
+          }
+        }
+      }
     }
+    pos = lineEnd + 1;
   }
   for (const [k, v] of modelLogState.active) if (now - v.at > MODEL_REQUEST_ACTIVE_MS) modelLogState.active.delete(k);
 }
@@ -437,26 +471,32 @@ function hasActiveModelRequest() {
 // Short /proc CPU probe over a host's process tree. This catches tool
 // execution even when the renderer is gone, the model is not streaming and the
 // DB write window has just lapsed (e.g. a long Bash command).
+function readSingleProcStat(pid) {
+  let stat;
+  try { stat = readFileSync('/proc/' + pid + '/stat', 'utf8'); } catch (_e) { return null; }
+  const close = stat.lastIndexOf(')');
+  if (close < 0) return null;
+  const open = stat.indexOf('(');
+  const comm = open >= 0 && close > open ? stat.slice(open + 1, close) : '';
+  const f = stat.slice(close + 2).split(' ');
+  return {
+    ppid: Number(f[1]) || 0,
+    cpu: (Number(f[11]) || 0) + (Number(f[12]) || 0),
+    start: Number(f[19]) || 0,
+    comm,
+  };
+}
 function readProcSnapshot() {
   const byPid = new Map();
   let names;
   try { names = readdirSync('/proc'); } catch (_e) { return byPid; }
   for (const name of names) {
-    if (!/^\d+$/.test(name)) continue;
+    const c0 = name.charCodeAt(0);
+    if (c0 < 48 || c0 > 57) continue;
     const pid = Number(name);
-    let stat;
-    try { stat = readFileSync('/proc/' + pid + '/stat', 'utf8'); } catch (_e) { continue; }
-    const close = stat.lastIndexOf(')');
-    if (close < 0) continue;
-    const open = stat.indexOf('(');
-    const comm = open >= 0 && close > open ? stat.slice(open + 1, close) : '';
-    const f = stat.slice(close + 2).split(' ');
-    byPid.set(pid, {
-      ppid: Number(f[1]) || 0,
-      cpu: (Number(f[11]) || 0) + (Number(f[12]) || 0),
-      start: Number(f[19]) || 0,
-      comm,
-    });
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const info = readSingleProcStat(pid);
+    if (info) byPid.set(pid, info);
   }
   return byPid;
 }
@@ -476,15 +516,16 @@ async function hostTreeBusy(rootPids, waitMs = 1000) {
   }
   if (tracked.size === 0) return false;
   await new Promise((r) => setTimeout(r, waitMs));
-  const second = readProcSnapshot();
+  // Second sample only stats the tracked subtree PIDs instead of re-scanning all of /proc.
   let cpuDelta = 0;
   let young = false;
   let uptime = 0;
   try { uptime = Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]) || 0; } catch (_e) { /* ignore */ }
   for (const pid of tracked) {
     const a = first.get(pid);
-    const b = second.get(pid);
-    if (!a || !b) continue;
+    if (!a) continue;
+    const b = readSingleProcStat(pid);
+    if (!b) continue;
     if (b.cpu > a.cpu) cpuDelta += b.cpu - a.cpu;
     // A fresh descendant means a turn just spawned a tool/subagent even before
     // it burns CPU. Do not count the host itself: a just-spawned host is not
@@ -516,15 +557,18 @@ function agentWorkActive(opts) {
   return agentWorkActiveCache.promise;
 }
 
-// /api/active is a synchronous handler; keep a cheap async-refreshed copy of the
-// CLI DB watermark so restart-safety can see a turn that has no recent frames.
-let lastCliWriteAt = 0;
-setInterval(async () => {
-  try {
-    const t = await latestAgentWriteAt();
-    if (t) lastCliWriteAt = t;
-  } catch (_e) { /* ignore */ }
-}, 5000).unref();
+// /api/active is a synchronous handler; keep a cheap non-overlapping refreshed
+// copy of the CLI DB watermark so restart-safety can see a turn with no frames.
+let lastCliWriteAt = latestAgentWriteAtSync();
+(function scheduleCliWriteRefresh() {
+  const timer = setTimeout(async () => {
+    try {
+      lastCliWriteAt = await latestAgentWriteAt();
+    } catch (_e) { /* ignore */ }
+    scheduleCliWriteRefresh();
+  }, 5000);
+  if (timer.unref) timer.unref();
+})();
 
 // Worktrees/workspace directories get deleted all the time (git worktree prune,
 // rm -rf). The official zcode-server treats a missing workspace cwd as a fatal
@@ -532,7 +576,13 @@ setInterval(async () => {
 // show "reconnecting". Prevent that by materializing any workspace directory
 // referenced by zcode's own settings / task index / session db before spawning
 // a host. We only create directories under the home directory.
+let ensureWorkspaceDirsAt = 0;
 async function ensureWorkspaceDirs() {
+  const now = Date.now();
+  // createSession() and spawnPipe() both call this back-to-back; debounce so we
+  // don't open both SQLite DBs twice on every host spawn.
+  if (now - ensureWorkspaceDirsAt < 10000) return;
+  ensureWorkspaceDirsAt = now;
   const zhome = process.env.ZCODE_HOME || path.join(os.homedir(), '.zcode');
   const home = os.homedir();
   const seen = new Set();
@@ -583,14 +633,16 @@ async function ensureWorkspaceDirs() {
   }
 }
 
-// persistent device id for the renderer
+// persistent device id for the renderer & host (must be a valid UUID v4;
+// host >= 4.x rejects legacy "zcode-webui-<uuid>" strings as Invalid UUID)
 const DEVICE_FILE = PATHS.deviceFile;
-let deviceId = '';
+let rawDeviceId = '';
 try {
-  if (existsSync(DEVICE_FILE)) deviceId = JSON.parse(readFileSync(DEVICE_FILE, 'utf8')).deviceId || '';
+  if (existsSync(DEVICE_FILE)) rawDeviceId = JSON.parse(readFileSync(DEVICE_FILE, 'utf8')).deviceId || '';
 } catch (_e) { /* ignore */ }
-if (!deviceId) {
-  deviceId = 'zcode-webui-' + randomUUID();
+let deviceId = normalizeDeviceId(rawDeviceId);
+if (!deviceId) deviceId = randomUUID();
+if (deviceId !== rawDeviceId) {
   try {
     mkdirSync(path.dirname(DEVICE_FILE), { recursive: true });
     writeFileSync(DEVICE_FILE, JSON.stringify({ deviceId }), { flag: 'w' });
@@ -1058,7 +1110,7 @@ async function spawnPipe() {
     locale: LOCALE,
     workspace: await pickWarmWorkspace(),
   });
-  const rpcDebug = process.env.ZCODE_WEBUI_DEBUG_RPC === '1';
+  const rpcDebug = DEBUG_RPC;
   const state = {
     kind: transport.kind,
     child: transport.child,
@@ -1073,7 +1125,7 @@ async function spawnPipe() {
     state.framesOut++;
     if (rpcDebug) { const l = rpcLogLine('RPC-out', payload); if (l) console.error('[rpc] ' + l); }
     if (state.onFrame && !state.closed) {
-      try { state.onFrame(Buffer.from(payload)); } catch (_e) { /* ignore */ }
+      try { state.onFrame(payload); } catch (_e) { /* ignore */ }
     }
   };
   transport.onStartupState = (st) => {
@@ -1147,7 +1199,19 @@ function wsTransport(ws) {
   return {
     kind: 'ws',
     isOpen() { return !!ws && ws.readyState === 1; },
-    send(payload) { try { ws.send(payload, { binary: true }); return true; } catch (_e) { return false; } },
+    send(payload) {
+      if (!ws || ws.readyState !== 1) return false;
+      if (typeof ws.bufferedAmount === 'number' && ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
+        if (!ws.__zwebuiBackpressure) {
+          ws.__zwebuiBackpressure = true;
+          console.error('[ws] send buffer exceeded ' + Math.round(ws.bufferedAmount / 1048576) +
+            'MB (cap ' + Math.round(WS_MAX_BUFFERED_BYTES / 1048576) + 'MB), terminating stalled socket');
+          try { ws.terminate(); } catch (_e) { /* ignore */ }
+        }
+        return false;
+      }
+      try { ws.send(payload, { binary: true }); return true; } catch (_e) { return false; }
+    },
     sendLine(line) { try { ws.send(String(line)); return true; } catch (_e) { return false; } },
     close(code, reason) { try { ws.close(code, reason); } catch (_e) { /* ignore */ } },
   };
@@ -1238,7 +1302,7 @@ function writeToHost(session, view, payload) {
     console.error('[bridge] dropped non-protocol inbound payload ' + payload.length + 'B first=' + (payload[0] ?? 'nil'));
     return true;
   }
-  if (process.env.ZCODE_WEBUI_DEBUG_RPC === '1') rpcLogIn(payload);
+  if (DEBUG_RPC) rpcLogIn(payload);
   // mode-boost bookkeeping: remember which conversation the renderer is
   // actively driving (every v4 conversation command carries a sessionId) so a
   // mode push has the right target even mid-turn
@@ -1339,11 +1403,37 @@ function viewsSnapshot(session, exceptTab) {
   return { activeCount: out.filter((x) => x.active).length, hosts: out };
 }
 
+// Release all buffered frames and lookup maps held by a closed session so GC
+// reclaims memory immediately even if a lingering socket/relay holds a ref.
+function clearSessionState(session) {
+  if (!session) return;
+  if (session.eraByTab) {
+    for (const [, era] of session.eraByTab) {
+      if (era.sent) era.sent.clear();
+      if (era.holdBuf) era.holdBuf.length = 0;
+      if (era.resumeBuf) era.resumeBuf.length = 0;
+      if (era.resumeLostResponses) era.resumeLostResponses.length = 0;
+      era.resumeBytes = 0;
+      era.parkedAt = 0;
+    }
+    session.eraByTab.clear();
+  }
+  if (session.mux) {
+    session.mux.pending.clear();
+    session.mux.events.clear();
+  }
+  if (session.presenceTabs) session.presenceTabs.clear();
+  if (session.pendingInbound) session.pendingInbound.length = 0;
+  if (session.frameTimes) session.frameTimes.length = 0;
+  session.firstDownstream = null;
+}
+
 function terminateSession(session, reason) {
   if (!session || session.closed) return;
   session.closed = true;
   for (const [, v] of session.views) viewDetach(v, 1011, 'host terminated');
   session.views.clear();
+  clearSessionState(session);
   const child = session.child;
   if (child && child.exitCode === null) {
     console.error('[zcode-webui] terminating host pid=' + child.pid + ' reason=' + reason);
@@ -1358,9 +1448,10 @@ function terminateSession(session, reason) {
 // broadcast to every view.
 function routeDownstream(session, payload) {
   const hdr = session.mux ? decodeRpcHeader(payload) : null;
-  // mode-boost bookkeeping: the host streams conversation topic frames for
-  // the active dialogue — a fallback target for a mode push
-  {
+  // mode-boost bookkeeping: the host streams conversation topic frames (type
+  // 204 events) for the active dialogue — skip 201/202/203 responses so huge
+  // file/diff payloads are never scanned on the hot path
+  if (!hdr || hdr.type === 204) {
     const topicSid = scanTopicSessionId(payload);
     if (topicSid) session.lastTopicSession = topicSid;
   }
@@ -1369,8 +1460,9 @@ function routeDownstream(session, payload) {
     if (!entry) {
       session.mux.dropped++;
       if (session.mux.dropped <= 5 || session.mux.dropped % 50 === 0) {
+        const tag = hdr.channel ? (' (' + hdr.channel + '.' + hdr.method + ')') : (' type=' + hdr.type);
         console.error('[mux] dropped stale response globalId=' + hdr.id +
-          ' (' + hdr.channel + '.' + hdr.method + ') owner gone, total=' + session.mux.dropped);
+          tag + ' owner gone, total=' + session.mux.dropped);
       }
       return;
     }
@@ -1396,8 +1488,9 @@ function routeDownstream(session, payload) {
     if (!entry) {
       session.mux.dropped++;
       if (session.mux.dropped <= 5 || session.mux.dropped % 50 === 0) {
+        const tag = hdr.channel ? (' (' + hdr.channel + '.' + hdr.method + ')') : (' type=' + hdr.type);
         console.error('[mux] dropped event globalId=' + hdr.id +
-          ' (' + hdr.channel + '.' + hdr.method + ') no live subscriber, total=' + session.mux.dropped);
+          tag + ' no live subscriber, total=' + session.mux.dropped);
       }
       return;
     }
@@ -1448,7 +1541,7 @@ function bufferForResume(view, out, hdr, entry) {
       ' — frames=' + droppedFrames + ' bytes=' + droppedBytes +
       ' incoming=' + out.length + 'B' +
       (hdr ? ' type=' + hdr.type : '') +
-      ' — the next resume of this tab will be forced to reload');
+      ' — the next resume of this tab will declare an offline gap');
     return false;
   }
   view.resumeBuf.push(Buffer.from(out));
@@ -1480,6 +1573,14 @@ function sendToView(session, entry, hdr, payload) {
   if (view.parkedAt) bufferForResume(view, out, hdr, entry);
 }
 
+// Cancel one abandoned host-side RPC call (PromiseCancel = 101) so the host
+// stops work instead of emitting a stale response that the mux has to drop.
+function cancelHostCall(session, gid) {
+  if (!session || session.closed || !session.child || session.child.exitCode !== null) return;
+  const frame = Buffer.concat([encodeRpcHeader([101, gid]), Buffer.from([0])]);
+  try { session.pipe.push(frame); } catch (_e) { /* host gone */ }
+}
+
 // Tear down a view's host-side event subscriptions by sending EventDispose
 // frames with the global ids the host knows. Used when a renderer era is
 // replaced: the host never learns that the browser page died, so without this
@@ -1494,6 +1595,32 @@ function disposeViewEvents(session, view) {
     const frame = Buffer.concat([encodeRpcHeader([103, gid]), Buffer.from([0])]);
     try { session.pipe.push(frame); } catch (_e) { /* host gone */ }
   }
+}
+
+// Retire a parked era completely: unsubscribe host events, cancel pending calls,
+// free replay buffers, and remove it from eraByTab.
+function retireEra(session, tabId, era, reason) {
+  if (!session || !era) return;
+  disposeViewEvents(session, era);
+  if (session.mux) {
+    for (const [gid, e] of session.mux.pending) {
+      if (e.view !== era) continue;
+      session.mux.pending.delete(gid);
+      cancelHostCall(session, gid);
+    }
+  }
+  const parkedFor = era.parkedAt ? Math.max(0, Math.round((Date.now() - era.parkedAt) / 1000)) : 0;
+  if (era.sent) era.sent.clear();
+  if (era.holdBuf) era.holdBuf.length = 0;
+  if (era.resumeBuf) era.resumeBuf.length = 0;
+  era.resumeBytes = 0;
+  era.resumeOverflow = false;
+  if (era.resumeLostResponses) era.resumeLostResponses.length = 0;
+  era.parkedAt = 0;
+  era.superseded = true;
+  if (session.eraByTab && session.eraByTab.get(tabId) === era) session.eraByTab.delete(tabId);
+  console.error('[ws] parked era retired tab=' + String(tabId || '').slice(0, 8) +
+    ' after ' + parkedFor + 's parked (' + reason + ')');
 }
 
 function releaseHold(view) {
@@ -1594,6 +1721,7 @@ async function createSession(userKey, tabId) {
     session.closed = true;
     for (const [, v] of session.views) viewDetach(v, 1011, 'host exited');
     session.views.clear();
+    clearSessionState(session);
     console.error('[zcode-webui] host exited pid=' + child.pid + ' code=' + code + ' signal=' + signal);
     // Only remove the CURRENT session for this userKey. A slow-to-die host from
     // an older session can exit after a new session has already replaced it;
@@ -1637,6 +1765,23 @@ function rebindView(session, tabId) {
 // Presence lease bookkeeping (see /api/presence and the reaper below). Entries
 // are tiny and capped; a closing beacon removes the tab immediately, a lost
 // beacon simply ages out of the lease window.
+function prunePresenceTabs(session, now = Date.now()) {
+  if (!session || !session.presenceTabs) return;
+  if (PRESENCE_LEASE_MS <= 0) { session.presenceTabs.clear(); return; }
+  for (const [id, p] of session.presenceTabs) {
+    const until = p.until || (p.at + PRESENCE_LEASE_MS);
+    if (until <= now) session.presenceTabs.delete(id);
+  }
+}
+function hasFreshTabPresence(session, tabId, now = Date.now()) {
+  if (PRESENCE_LEASE_MS <= 0 || !session || !session.presenceTabs || !tabId) return false;
+  const p = session.presenceTabs.get(tabId);
+  if (!p) return false;
+  const until = p.until || (p.at + PRESENCE_LEASE_MS);
+  if (until > now) return true;
+  session.presenceTabs.delete(tabId);
+  return false;
+}
 function notePresence(session, tabId, state, closing, renewOnly, ttlMs) {
   if (!session || session.closed || !tabId) return;
   const now = Date.now();
@@ -1644,6 +1789,15 @@ function notePresence(session, tabId, state, closing, renewOnly, ttlMs) {
   if (closing) {
     session.presenceTabs.delete(tabId);
     session.presenceAt = now;
+    const era = session.eraByTab && session.eraByTab.get(tabId);
+    if (era) {
+      era.closingAt = now;
+      // If this tab is already detached AND another live view keeps the host's
+      // liveness signal alive, retire the closed tab's ghost subscriptions now.
+      if (session.views.get(tabId) !== era && session.views.size > 0) {
+        retireEra(session, tabId, era, 'closing beacon');
+      }
+    }
     return;
   }
   // A raw websocket is not a page lease: only the page's HTTP heartbeat creates
@@ -1657,7 +1811,11 @@ function notePresence(session, tabId, state, closing, renewOnly, ttlMs) {
   // every one of them (the 45 s HTTP heartbeat is the normal renewal path).
   // A freeze/bfcache beacon (requestedTtl > 0) must always win, even if a frame
   // renewed the entry a second earlier.
-  if (prev && now - prev.at < 5000 && requestedTtl <= 0) return;
+  const renewDebounceMs = Math.min(5000, Math.floor(PRESENCE_LEASE_MS / 3));
+  if (prev && now - prev.at < renewDebounceMs && requestedTtl <= 0) return;
+  if (!session.presenceTabs.has(tabId) && session.presenceTabs.size >= PRESENCE_MAX_TABS) {
+    prunePresenceTabs(session, now);
+  }
   if (!session.presenceTabs.has(tabId) && session.presenceTabs.size >= PRESENCE_MAX_TABS) {
     let oldestId = null, oldestAt = Infinity;
     for (const [id, p] of session.presenceTabs) {
@@ -1668,13 +1826,10 @@ function notePresence(session, tabId, state, closing, renewOnly, ttlMs) {
   session.presenceTabs.set(tabId, { at: now, until, state: String(state || '') });
   session.presenceAt = now;
 }
-function hasFreshPresence(session, now) {
+function hasFreshPresence(session, now = Date.now()) {
   if (PRESENCE_LEASE_MS <= 0 || !session || !session.presenceTabs) return false;
-  for (const [, p] of session.presenceTabs) {
-    const until = p.until || (p.at + PRESENCE_LEASE_MS);
-    if (until > now) return true;
-  }
-  return false;
+  prunePresenceTabs(session, now);
+  return session.presenceTabs.size > 0;
 }
 
 // Idle-session reaper: a session whose views have ALL gone away parks detached;
@@ -1702,54 +1857,233 @@ if (DETACHED_TTL_MS > 0) {
   }, REAP_INTERVAL_MS).unref();
 }
 
-// Idle agent-CLI reaper (2026-11-16). The official host spawns a batch of agent
-// app-servers per page connect (observed 7 x 200-450MB for one load) and only
-// closes them through the desktop transport's dispose, which a web session never
-// triggers: after the page is gone they sit at 0 CPU for hours. Two days of
-// mobile reloads left 17 of them (~985MB RSS + swap) and helped push the box into
-// permanent swap thrash. This reaps the idle ones from the outside.
-//
-// Only when the global busy guard says nothing is running AND the session has no
-// attached view and no fresh page lease; then only depth>=2 descendants whose
-// comm is zcode* and whose whole subtree held its CPU ticks for the idle window.
-// The host respawns an attachment runtime on the next connect, so this costs one
-// spawn, never history. See src/agent-proc-reaper.mjs for the full contract.
+// Idle agent-CLI reaper (2026-11-16, fixed for ZCode 4.x).
+// In 4.x `zcode-host` spawns one `zcode-cli` per workspace (depth 1 under
+// `zcode-host`) with no idleTimeoutMs on the main lane, and each active
+// workspace spawns 6-7 MCP servers (~1.25GB). Even while a browser tab is open,
+// other workspaces can sit completely idle for hours eating gigabytes of RAM +
+// swap. We track CPU rates on every tick for ALL live hosts and only reap a
+// `zcode-cli` when:
+//   * its workspace has no running/recent-error/recently-updated task,
+//     no in-flight model request, and is not the UI's active conversation;
+//   * it has NO non-MCP child processes (zsh/bash/python/sleep/etc.);
+//   * its entire subtree (including MCP children) stayed below maxIdleCpuPct
+//     for the full idle window (10m detached / 20m attached).
 const PROC_REAPER_MODE = String(process.env.ZCODE_WEBUI_PROC_REAPER || 'on').toLowerCase();
 const PROC_REAPER = createAgentProcReaper({
   minDepth: Number(process.env.ZCODE_WEBUI_PROC_REAPER_MIN_DEPTH) || undefined,
   minAgeMs: Number(process.env.ZCODE_WEBUI_PROC_REAPER_MIN_AGE_MS) || undefined,
   idleMs: Number(process.env.ZCODE_WEBUI_PROC_REAPER_IDLE_MS) || undefined,
+  attachedIdleMs: process.env.ZCODE_WEBUI_PROC_REAPER_ATTACHED_IDLE_MS !== undefined
+    ? Number(process.env.ZCODE_WEBUI_PROC_REAPER_ATTACHED_IDLE_MS)
+    : undefined,
+  maxIdleCpuPct: process.env.ZCODE_WEBUI_PROC_REAPER_MAX_IDLE_CPU_PCT !== undefined
+    ? Number(process.env.ZCODE_WEBUI_PROC_REAPER_MAX_IDLE_CPU_PCT)
+    : undefined,
   maxPerTick: Number(process.env.ZCODE_WEBUI_PROC_REAPER_MAX_PER_TICK) || undefined,
 });
-if (PROC_REAPER_MODE !== 'off') {
-  setInterval(async () => {
+
+// Per-workspace activity lookup for the agent-CLI reaper (fast <3ms: reads the
+// small tasks-index.sqlite + indexed PK lookups on cli db.sqlite for active
+// model requests / open UI conversations). Fail-safe: unreadable index or
+// unmappable in-flight model request sets globalBusy=true so nothing is reaped.
+async function activeWorkspacesForReaper(liveSessions) {
+  const protectedWorkspaces = new Set();
+  const addWs = (p) => {
+    if (!p || typeof p !== 'string') return;
+    try { protectedWorkspaces.add(path.resolve(p)); } catch (_e) { /* ignore */ }
+  };
+  const now = Date.now();
+  let globalBusy = false;
+
+  // 1) tasks-index.sqlite: protect every workspace with a running task (2h),
+  //    recent error task (30m retry limbo), or any task updated inside
+  //    AGENT_WRITE_ACTIVE_MS, plus keep the most recent workspace warm when a
+  //    view is attached.
+  const idxPath = tasksIndexPath();
+  if (existsSync(idxPath)) {
     try {
-      if (await agentWorkActive()) return;            // a turn/tool/model call is in flight
-      const now = Date.now();
-      const roots = [];
-      for (const s of sessions.values()) {
-        if (s.closed || !s.child || s.child.exitCode !== null) continue;
-        if (s.views.size > 0) continue;               // a page is attached: not ours to prune
-        if (hasFreshPresence(s, now)) continue;       // page alive (lease), just no socket
-        roots.push(s.child.pid);
-      }
-      if (roots.length === 0) return;
-      let uptimeSec = 0;
-      try { uptimeSec = Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]) || 0; } catch (_e) { /* ignore */ }
-      const res = PROC_REAPER.tick({
-        snapshot: readProcSnapshot(), roots, uptimeSec, now,
-        dryRun: PROC_REAPER_MODE === 'dry-run' || PROC_REAPER_MODE === 'log',
-      });
-      if (res.pids && res.pids.length) {
-        console.error('[proc-reaper] SIGTERM idle agent cli pid=' + res.pids.join(',') +
-          ' (candidates=' + res.candidates + ', mode=' + PROC_REAPER_MODE + ')');
-      } else if (res.wouldReap && res.wouldReap.length) {
-        console.error('[proc-reaper] dry-run: would reap ' + res.wouldReap.join(',') + ' (candidates=' + res.candidates + ')');
-      }
-    } catch (e) {
-      console.error('[proc-reaper] tick failed: ' + ((e && e.message) || e));
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(idxPath, { readOnly: true });
+      try {
+        try {
+          const rows = db.prepare(
+            "SELECT DISTINCT workspace_path, worktree_root FROM tasks WHERE " +
+            "(task_status = 'running' AND updated_at > ?) OR " +
+            "(task_status = 'error' AND updated_at > ?) OR " +
+            "(updated_at > ?)"
+          ).all(now - RUNNING_TASK_STALE_MS, now - 30 * 60 * 1000, now - AGENT_WRITE_ACTIVE_MS);
+          for (const r of rows) { addWs(r.workspace_path); addWs(r.worktree_root); }
+          if (liveSessions.some((s) => s.views.size > 0)) {
+            const latest = db.prepare(
+              "SELECT workspace_path, worktree_root FROM tasks ORDER BY updated_at DESC LIMIT 1"
+            ).get();
+            if (latest) { addWs(latest.workspace_path); addWs(latest.worktree_root); }
+          }
+        } catch (_colErr) {
+          // Minimal test fixtures only have (task_id, task_status, updated_at, title)
+          const row = db.prepare(
+            "SELECT COUNT(*) AS n FROM tasks WHERE task_status = 'running' AND updated_at > ?"
+          ).get(now - RUNNING_TASK_STALE_MS);
+          if ((row && row.n) > 0) globalBusy = true;
+        }
+      } finally { db.close(); }
+    } catch (_e) {
+      globalBusy = true; // unreadable index: fail-safe
     }
-  }, REAP_INTERVAL_MS).unref();
+  }
+
+  // 2) Active model requests (CLI log) + currently open UI conversations:
+  //    resolve sessionId -> directory via PRIMARY KEY lookup in cli db.sqlite.
+  scanModelRequestLog();
+  const modelSessionIds = [];
+  for (const [, v] of modelLogState.active) {
+    if (v && v.sessionId) modelSessionIds.push(v.sessionId);
+    else globalBusy = true; // active model request with unknown session: fail-safe
+  }
+  const uiSessionIds = [];
+  for (const s of liveSessions) {
+    if (s.views.size === 0) continue;
+    if (s.activeConvSession) uiSessionIds.push(s.activeConvSession);
+    if (s.lastTopicSession) uiSessionIds.push(s.lastTopicSession);
+  }
+  const lookupIds = [...new Set([...modelSessionIds, ...uiSessionIds])];
+  if (lookupIds.length > 0) {
+    const dbPath = cliDatabasePath();
+    const resolved = new Set();
+    if (existsSync(dbPath)) {
+      try {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const stmt = db.prepare('SELECT directory, path FROM session WHERE id = ?');
+          for (const sid of lookupIds) {
+            const row = stmt.get(sid);
+            if (row) {
+              if (row.directory) { addWs(row.directory); resolved.add(sid); }
+              if (row.path) { addWs(row.path); resolved.add(sid); }
+            }
+          }
+        } finally { db.close(); }
+      } catch (_e) { /* handled below */ }
+    }
+    for (const sid of modelSessionIds) {
+      if (!resolved.has(sid)) globalBusy = true; // cannot map in-flight model call -> fail-safe
+    }
+  }
+
+  return { globalBusy, protectedWorkspaces };
+}
+
+// Populate cwd (for zcode-cli) and cmdline (for their direct/nested children)
+// ONLY for processes under our host roots (~10-30 pids), keeping /proc I/O tiny.
+function enrichProcSnapshot(snapshot, roots) {
+  const kids = new Map();
+  for (const [pid, p] of snapshot) {
+    if (!kids.has(p.ppid)) kids.set(p.ppid, []);
+    kids.get(p.ppid).push(pid);
+  }
+  const queue = [];
+  const seen = new Set();
+  for (const r of roots) {
+    if (!snapshot.has(r)) continue;
+    seen.add(r);
+    queue.push([r, 0, false]);
+  }
+  while (queue.length > 0) {
+    const [pid, depth, underCli] = queue.shift();
+    const p = snapshot.get(pid);
+    if (!p) continue;
+    const isCli = depth >= 1 && p.comm === 'zcode-cli';
+    if (isCli) {
+      try { p.cwd = path.resolve(readlinkSync('/proc/' + pid + '/cwd')); } catch (_e) { /* gone/eperm */ }
+    } else if (underCli) {
+      try {
+        p.cmdline = readFileSync('/proc/' + pid + '/cmdline', 'utf8').replace(/\0+/g, ' ').trim();
+      } catch (_e) { /* gone/eperm */ }
+    }
+    if (depth < 6) {
+      for (const c of kids.get(pid) || []) {
+        if (seen.has(c)) continue;
+        seen.add(c);
+        queue.push([c, depth + 1, underCli || isCli]);
+      }
+    }
+  }
+}
+
+let procReaperRunning = false;
+let procReaperLastPressureAt = 0;
+async function runProcReaperTick({ pressure = false } = {}) {
+  if (PROC_REAPER_MODE === 'off' || procReaperRunning) return;
+  procReaperRunning = true;
+  try {
+    const now = Date.now();
+    if (pressure) procReaperLastPressureAt = now;
+    const liveSessions = [];
+    const roots = [];
+    const rootIdleMs = new Map();
+    for (const s of sessions.values()) {
+      if (s.closed || !s.child || s.child.exitCode !== null) continue;
+      liveSessions.push(s);
+      roots.push(s.child.pid);
+      const detachedNoLease = s.views.size === 0 && !hasFreshPresence(s, now);
+      if (detachedNoLease) {
+        const w = pressure ? Math.min(PROC_REAPER.config.idleMs, 5 * 60 * 1000) : PROC_REAPER.config.idleMs;
+        rootIdleMs.set(s.child.pid, w);
+      } else if (PROC_REAPER.config.attachedIdleMs > 0) {
+        const w = pressure
+          ? Math.min(PROC_REAPER.config.attachedIdleMs, 5 * 60 * 1000)
+          : PROC_REAPER.config.attachedIdleMs;
+        rootIdleMs.set(s.child.pid, w);
+      } else {
+        rootIdleMs.set(s.child.pid, 0); // track CPU state only; attached reaping disabled
+      }
+    }
+    if (roots.length === 0) return;
+
+    const { globalBusy, protectedWorkspaces } = await activeWorkspacesForReaper(liveSessions);
+    if (globalBusy) {
+      // Keep sampling CPU history every tick, but disable reaping while globalBusy.
+      for (const r of roots) rootIdleMs.set(r, 0);
+    }
+    const snapshot = readProcSnapshot();
+    enrichProcSnapshot(snapshot, roots);
+    let uptimeSec = 0;
+    try { uptimeSec = Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]) || 0; } catch (_e) { /* ignore */ }
+    const res = PROC_REAPER.tick({
+      snapshot,
+      roots,
+      rootIdleMs,
+      protectedWorkspaces,
+      uptimeSec,
+      now,
+      dryRun: PROC_REAPER_MODE === 'dry-run' || PROC_REAPER_MODE === 'log',
+    });
+    if (res.pids && res.pids.length) {
+      const cwds = (res.picked || []).map((c) => c.cwd ? path.basename(c.cwd) : '?').join(',');
+      console.error('[proc-reaper] SIGTERM idle agent cli pid=' + res.pids.join(',') +
+        ' ws=[' + cwds + '] (candidates=' + res.candidates + ', protected=' + res.protectedCount +
+        (pressure ? ', pressure=1' : '') + ', mode=' + PROC_REAPER_MODE + ')');
+    } else if (res.wouldReap && res.wouldReap.length) {
+      console.error('[proc-reaper] dry-run: would reap ' + res.wouldReap.join(',') +
+        ' (candidates=' + res.candidates + ', protected=' + res.protectedCount + ')');
+    }
+  } catch (e) {
+    console.error('[proc-reaper] tick failed: ' + ((e && e.message) || e));
+  } finally {
+    procReaperRunning = false;
+  }
+}
+
+if (PROC_REAPER_MODE !== 'off') {
+  const scheduleProcReaper = () => {
+    setTimeout(async () => {
+      await runProcReaperTick({ pressure: false });
+      scheduleProcReaper();
+    }, REAP_INTERVAL_MS).unref();
+  };
+  scheduleProcReaper();
 }
 
 // A relay is a VIEW now, not a host of its own (see attachView): an abandoned
@@ -1885,7 +2219,22 @@ function handleRequest(req, res) {
         total: all.filter((s) => !s.closed).length,
         views: all.reduce((n, s) => n + (s.closed ? 0 : s.views.size), 0),
         detached: all.filter((s) => !s.closed && s.views.size === 0).length,
-        presence: all.reduce((n, s) => n + (!s.closed && s.presenceTabs ? s.presenceTabs.size : 0), 0),
+        presence: (() => {
+          const now = Date.now();
+          let count = 0;
+          for (const s of all) {
+            if (s.closed || !s.presenceTabs) continue;
+            prunePresenceTabs(s, now);
+            count += s.presenceTabs.size;
+          }
+          return count;
+        })(),
+        parkedEras: all.reduce((n, s) => {
+          if (s.closed || !s.eraByTab) return n;
+          let p = 0;
+          for (const [tid, era] of s.eraByTab) if (s.views.get(tid) !== era && era.parkedAt) p++;
+          return n + p;
+        }, 0),
       },
       reaper: { enabled: DETACHED_TTL_MS > 0, ttlMs: DETACHED_TTL_MS, intervalMs: REAP_INTERVAL_MS },
       httpRelays: httpRelays.size,
@@ -1903,14 +2252,19 @@ function handleRequest(req, res) {
           config: {
             minDepth: PROC_REAPER.config.minDepth,
             idleMs: PROC_REAPER.config.idleMs,
+            attachedIdleMs: PROC_REAPER.config.attachedIdleMs,
             minAgeMs: PROC_REAPER.config.minAgeMs,
+            maxIdleCpuPct: PROC_REAPER.config.maxIdleCpuPct,
             maxPerTick: PROC_REAPER.config.maxPerTick,
           },
           ticks: PROC_REAPER.stats.ticks,
           reaped: PROC_REAPER.stats.reaped,
           lastReapedAt: PROC_REAPER.stats.lastReapedAt || null,
+          lastPressureAt: procReaperLastPressureAt || null,
           lastPids: PROC_REAPER.stats.lastPids,
           lastCandidates: PROC_REAPER.stats.lastCandidates,
+          lastProtected: PROC_REAPER.stats.lastProtected,
+          lastReason: PROC_REAPER.stats.lastReason || null,
           history: PROC_REAPER.history.slice(-3),
         },
       },
@@ -1989,6 +2343,7 @@ function handleRequest(req, res) {
         return sendJson(res, 200, { ok: false, staleEra: true, error: 'era gone' });
       }
       entry.view = attached.view;
+      attached.view.relayEntry = entry;
       httpRelays.set(id, entry);
       const pipe = session.pipe;
       console.error('[bridge] http session opened id=' + id + ' host=' + (pipe.hello.version || '?') +
@@ -2039,6 +2394,9 @@ function handleRequest(req, res) {
     });
     req.on('end', () => {
       if (overflowed) return;
+      if (entry.closed || !entry.view || entry.view.superseded || entry.session.views.get(entry.view.tabId) !== entry.view) {
+        return sendJson(res, 410, { ok: false, error: 'session gone' });
+      }
       const payload = Buffer.concat(chunks);
       notePresence(entry.session, entry.view.tabId, 'relay', false, true);
       // transport control lines ('{' …) are not host frames: same handling as the
@@ -2229,6 +2587,7 @@ function handleRequest(req, res) {
     // Two extra truth sources for a silent turn: the CLI DB watermark is updated
     // as the turn advances, and an unmatched model.request.started in the CLI log
     // covers a single slow SSE call (the case that fooled the old reaper).
+    lastCliWriteAt = latestAgentWriteAtSync();
     const writeAge = lastCliWriteAt ? now - lastCliWriteAt : Infinity;
     const writeBusy = writeAge <= AGENT_WRITE_ACTIVE_MS;
     if (writeBusy) reasons.push('CLI DB written ' + Math.max(1, Math.round(writeAge / 1000)) + 's ago');
@@ -2488,6 +2847,9 @@ function attachView(session, tabId, transport, opts) {
   const view = {
     tabId, transport,
     ws: transport.kind === 'ws' ? ((opts && opts.ws) || null) : null,
+    relayEntry: null,
+    superseded: false,
+    closingAt: 0,
     sent: new Set(),                       // globalIds this renderer is awaiting
     holdFrames: false, holdBuf: [], holdSkipOnce: false, replayInitOnCapture: false,
     lastFrameAt: 0,
@@ -2516,6 +2878,21 @@ function attachView(session, tabId, transport, opts) {
     prevView.resumeBytes = 0;
     gapDeclared = true;
   }
+  if (prevView && prevView !== view) {
+    // Supersede the previous view immediately so a racing old socket/relay can
+    // never inject late frames or leak ghost mux.events subscriptions.
+    prevView.superseded = true;
+    if (session.views.get(tabId) === prevView) {
+      viewDetach(prevView, 1000, 'superseded');
+    }
+    if (prevView.relayEntry) {
+      const oldRelay = prevView.relayEntry;
+      prevView.relayEntry = null;
+      oldRelay.closed = true;
+      finishRelayWaiter(oldRelay);
+      httpRelays.delete(oldRelay.id);
+    }
+  }
   if (adopted && !resume) {
     // fresh renderer bootstrapping against a mid-stream host: gate downstream
     // until its port-ready ack (or failsafe) so it sees Initialize first
@@ -2530,16 +2907,19 @@ function attachView(session, tabId, transport, opts) {
       // hot reconnect of the SAME live renderer: its era continues — re-point
       // the ownership records at the new transport or responses/fires for its
       // in-flight calls and subscriptions would be dropped forever
-      for (const [, e] of session.mux.pending) if (e.view === prevView) e.view = view;
+      for (const [gid, e] of session.mux.pending) {
+        if (e.view === prevView) { e.view = view; view.sent.add(gid); }
+      }
       for (const [, e] of session.mux.events) if (e.view === prevView) e.view = view;
     } else {
       // fresh renderer era of this tab: the old renderer is gone without the
-      // host ever noticing, so explicitly unsubscribe its events (calls just
-      // expire — their stale responses are dropped by the mux)
+      // host ever noticing, so explicitly unsubscribe its events and cancel its
+      // in-flight calls so the host stops work cleanly.
       disposeViewEvents(session, prevView);
       for (const [gid, e] of session.mux.pending) if (e.view === prevView) {
         session.mux.pending.delete(gid);
         prevView.sent.delete(gid);
+        cancelHostCall(session, gid);
       }
       prevView.sent.clear();
       prevView.holdBuf.length = 0;           // eraByTab keeps the object alive — drop its buffers
@@ -2586,6 +2966,7 @@ function attachView(session, tabId, transport, opts) {
           session.mux.pending.delete(gid);
           view.sent.delete(gid);
           session.mux.dropped++;
+          cancelHostCall(session, gid);
           try { sendToView(session, e, { id: gid }, errorAckFor(gid, 'zcode-webui: response lost during disconnect (synthesized timeout)')); } catch (_e) { /* view may close again immediately */ }
         }
       }
@@ -2621,6 +3002,13 @@ function detachView(session, view, reason) {
   view.holdBuf.length = 0;               // eraByTab keeps the object alive — drop its buffers
   view.holdFrames = false;               // never mounted or still holding: parked buffering takes over
   view.parkedAt = Date.now();            // era parks: downstream frames buffer for resume replay
+  if (view.closingAt && session.views.size > 0) {
+    // The page explicitly announced pagehide (closing=true) AND another live
+    // viewer remains on this host: retire immediately instead of parking ghosts.
+    retireEra(session, view.tabId, view, 'tab closed');
+    console.error('[' + reason + '] view closed tab=' + view.tabId.slice(0, 8) + ' — ' + session.views.size + ' viewer(s) remain');
+    return;
+  }
   if (session.views.size === 0) {
     if (session.framesIn === 0 && session.framesOut === 0) {
       console.error('[' + reason + '] closed before traffic, terminating host pid=' + session.child.pid);
@@ -2665,7 +3053,7 @@ function handleViewControl(session, view, text) {
 
 // One inbound binary frame from a page.
 function viewIngest(session, view, payload) {
-  if (session.closed) return;
+  if (session.closed || !view || view.superseded || session.views.get(view.tabId) !== view) return;
   if (view.lastFrameAt === 0) view.lastFrameAt = Date.now();
   if (session.hello) writeToHost(session, view, payload);
   else session.pendingInbound.push({ view, payload });   // flushed with its owner (see FrameParser callback)
@@ -2775,7 +3163,7 @@ wss.on('connection', (ws, req, session, meta) => {
   // listeners FIRST (a client answering the ready signal instantly must not
   // lose its first frame), announcements after
   ws.on('message', (data, isBinary) => {
-    if (session.closed) return;
+    if (session.closed || view.superseded || session.views.get(tabId) !== view) return;
     notePresence(session, tabId, 'ws', false, true);
     if (!isBinary) { handleViewControl(session, view, data); return; }
     viewIngest(session, view, Buffer.isBuffer(data) ? data : Buffer.from(data));
@@ -2837,7 +3225,10 @@ setInterval(() => {
 // reclaimed host is terminated exactly like the idle reaper does it — a fresh
 // host spawns on the next page connect, and session history is untouched.
 // Cost: one /proc read per host per interval (15 s default), nothing per request.
-const MEMORY_GUARD = createMemoryGuard({ getHosts: () => collectHostPids(sessions, httpRelays) });
+const MEMORY_GUARD = createMemoryGuard({
+  getHosts: () => collectHostPids(sessions, httpRelays),
+  includeTree: true,
+});
 function reclaimHostForMemory(decision) {
   const victim = [...sessions.values()].find((s) => !s.closed && s.child && s.child.pid === decision.pid);
   console.error('[mem-guard] RECLAIM host pid=' + decision.pid + ' rss=' + decision.hostRssMb + 'MB — ' + decision.reason);
@@ -2859,63 +3250,68 @@ if (MEMORY_GUARD.config.enabled) {
     if (decision.action === 'warn') {
       console.error('[mem-guard] WARN host pid=' + decision.pid + ' rss=' + decision.hostRssMb + 'MB — ' + decision.reason);
     }
+    // When host children (zcode-cli + MCPs) push tree memory high or system
+    // memory is tight, trigger an immediate idle-CLI reap pass (throttled to
+    // once per 60s) instead of waiting or killing a live host.
+    if (decision.treePressure && PROC_REAPER_MODE !== 'off' && Date.now() - procReaperLastPressureAt >= 60000) {
+      void runProcReaperTick({ pressure: true });
+    }
   }, MEMORY_GUARD.config.intervalMs).unref();
 }
 
 // Parked-era cleanup: a tab whose socket closed buffers downstream frames for a
-// resume that may never come. We deliberately DO NOT dispose its host-side
-// subscriptions on the old RESUME_PARK_MS timer: those subscriptions are the
-// reaper's frame-liveness signal, and disposing them at minute 10 made a long,
-// active turn look idle (2026-10-18 postmortem). The host reaper owns cleanup.
-// To bound ghost listeners we only retire a parked era once the host has been
-// quiet for a full FRAME_QUIET_MS and no model/DB activity is in flight, plus a
-// hard cap on parked eras per session (each still replayed on hot resume).
+// resume that may never come. Presence is checked PER-TAB (not session-wide),
+// so an active desktop tab can no longer pin dead tabs from hours ago in
+// eraByTab/mux.events. To preserve the 2026-10-18 frame-liveness invariant, the
+// LAST remaining parked era on a detached host (views=0) is still kept while
+// frames flow or agent work is active.
 const PARKED_ERA_MAX = 16;
 if (RESUME_PARK_MS > 0) {
-  setInterval(async () => {
-    const now = Date.now();
-    const writeAt = await latestAgentWriteAt();
-    const agentBusy = hasActiveModelRequest() || (writeAt && now - writeAt <= AGENT_WRITE_ACTIVE_MS);
-    for (const s of [...sessions.values()]) {
-      if (s.closed || !s.eraByTab) continue;
-      // A live page keeps its parked era indefinitely: its renderer is still
-      // mounted and a hot resume is the only way to avoid a full reload. The
-      // lease disappearing (page closed / browser killed) restores the normal
-      // RESUME_PARK_MS cleanup below.
-      if (hasFreshPresence(s, now)) continue;
-      const candidates = [];
-      for (const [tabId, era] of s.eraByTab) {
-        if (s.views.get(tabId) === era || !era.parkedAt) continue;
-        if (now - era.parkedAt <= RESUME_PARK_MS) continue;
-        candidates.push([tabId, era]);
-      }
-      if (candidates.length === 0) continue;
-      candidates.sort((a, b) => a[1].parkedAt - b[1].parkedAt);
-      const overCap = Math.max(0, candidates.length - PARKED_ERA_MAX);
-      for (let i = 0; i < candidates.length; i++) {
-        const [tabId, era] = candidates[i];
-        const force = i < overCap;
-        if (!force) {
-          if (s.lastFrameAt && now - s.lastFrameAt <= FRAME_QUIET_MS) continue;
-          if (agentBusy) continue;
+  const runParkedEraSweep = async () => {
+    try {
+      const now = Date.now();
+      const writeAt = await latestAgentWriteAt();
+      const agentBusy = hasActiveModelRequest() || (writeAt && now - writeAt <= AGENT_WRITE_ACTIVE_MS);
+      for (const s of [...sessions.values()]) {
+        if (s.closed || !s.eraByTab) continue;
+        prunePresenceTabs(s, now);
+        let totalParked = 0;
+        const candidates = [];
+        for (const [tabId, era] of s.eraByTab) {
+          if (s.views.get(tabId) === era || !era.parkedAt) continue;
+          totalParked++;
+          if (hasFreshTabPresence(s, tabId, now)) continue;
+          const closedGraceDone = era.closingAt > 0 && now - era.closingAt >= 5000;
+          if (!closedGraceDone && now - era.parkedAt <= RESUME_PARK_MS) continue;
+          candidates.push([tabId, era, closedGraceDone]);
         }
-        disposeViewEvents(s, era);
-        if (s.mux) {
-          for (const [gid, e] of s.mux.pending) if (e.view === era) s.mux.pending.delete(gid);
+        if (candidates.length === 0) continue;
+        candidates.sort((a, b) => a[1].parkedAt - b[1].parkedAt);
+        let remainingParked = totalParked;
+        for (const [tabId, era, closedGraceDone] of candidates) {
+          const overCap = remainingParked > PARKED_ERA_MAX;
+          const isLastDetachedSignal = s.views.size === 0 && remainingParked <= 1;
+          if (isLastDetachedSignal && !overCap) {
+            if (s.lastFrameAt && now - s.lastFrameAt <= FRAME_QUIET_MS) continue;
+            if (agentBusy) continue;
+          }
+          const why = overCap
+            ? 'parked-era cap'
+            : (closedGraceDone ? 'tab closed' : (s.views.size > 0 ? 'tab lease expired; live viewer present' : 'host idle; late resume will reload'));
+          retireEra(s, tabId, era, why);
+          remainingParked--;
         }
-        const parkedFor = Math.max(0, Math.round((now - era.parkedAt) / 1000));
-        era.resumeBuf.length = 0;
-        era.resumeBytes = 0;
-        era.resumeOverflow = false;
-        if (era.resumeLostResponses) era.resumeLostResponses.length = 0;
-        era.parkedAt = 0;
-        s.eraByTab.delete(tabId);
-        console.error('[ws] parked era retired tab=' + tabId.slice(0, 8) +
-          ' after ' + parkedFor + 's parked' +
-          (force ? ' (parked-era cap)' : ' (host idle; late resume will reload)'));
       }
-    }
-  }, 30000).unref();
+    } catch (_e) { /* never crash the sweeper */ }
+  };
+  const PARKED_ERA_SWEEP_MS = Math.max(250, Math.min(30000, RESUME_PARK_MS || 30000));
+  const scheduleParkedEraSweep = () => {
+    setTimeout(async () => {
+      await runParkedEraSweep();
+      scheduleParkedEraSweep();
+    }, PARKED_ERA_SWEEP_MS).unref();
+  };
+  scheduleParkedEraSweep();
 }
 
 // Stale-call sweeper: a mux pending entry whose host never answered would
@@ -2939,6 +3335,7 @@ setInterval(() => {
       if (e.view && e.view.sent) e.view.sent.delete(gid);
       s.mux.dropped++;
       reaped++;
+      cancelHostCall(s, gid);
       if (e.view && viewIsOpen(e.view) && s.views.get(e.view.tabId) === e.view) {
         try {
           sendToView(s, e, { id: gid }, errorAckFor(gid, 'zcode-webui: no response within ' + Math.round(PENDING_CALL_TTL_MS / 1000) + 's (synthesized timeout)'));

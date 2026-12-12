@@ -52,7 +52,7 @@
 // the legacy *_MB names still work and win over the ratios):
 //   ZCODE_WEBUI_MEM_GUARD_WARN_RSS_MB / _KILL_RSS_MB / _HARD_RSS_MB
 //   ZCODE_WEBUI_MEM_GUARD_MIN_AVAIL_MB / _SOFT_AVAIL_MB
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 
 function envNum(name, dflt) {
   const raw = process.env[name];
@@ -81,16 +81,19 @@ export function memoryGuardConfig() {
     warnRssPct: envNum('ZCODE_WEBUI_MEM_GUARD_WARN_RSS_PCT', 0.06),
     killRssPct: envNum('ZCODE_WEBUI_MEM_GUARD_KILL_RSS_PCT', 0.08),
     hardRssPct: envNum('ZCODE_WEBUI_MEM_GUARD_HARD_RSS_PCT', 0.20),
+    treeWarnPct: envNum('ZCODE_WEBUI_MEM_GUARD_TREE_WARN_PCT', 0.20),
     // floors for machines too small for the ratios to be meaningful
     warnRssMbFloor: 768,
     killRssMbFloor: 768,
     hardRssMbFloor: 2048,
+    treeWarnMbFloor: 2048,
     minAvailMbFloor: 512,
     softAvailMbFloor: 1024,
     // explicit absolute overrides (legacy env names)
     warnRssMbOverride: envOverride('ZCODE_WEBUI_MEM_GUARD_WARN_RSS_MB'),
     killRssMbOverride: envOverride('ZCODE_WEBUI_MEM_GUARD_KILL_RSS_MB'),
     hardRssMbOverride: envOverride('ZCODE_WEBUI_MEM_GUARD_HARD_RSS_MB'),
+    treeWarnMbOverride: envOverride('ZCODE_WEBUI_MEM_GUARD_TREE_WARN_MB'),
     minAvailMbOverride: envOverride('ZCODE_WEBUI_MEM_GUARD_MIN_AVAIL_MB'),
     softAvailMbOverride: envOverride('ZCODE_WEBUI_MEM_GUARD_SOFT_AVAIL_MB'),
   };
@@ -156,6 +159,66 @@ export function sampleHostFootprintMb(pid) {
   }
 }
 
+// Build parent->children map from /proc/<pid>/stat in a single sweep.
+function scanProcChildren() {
+  const kids = new Map();
+  let names;
+  try { names = readdirSync('/proc'); } catch (_e) { return kids; }
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    let stat;
+    try { stat = readFileSync('/proc/' + pid + '/stat', 'utf8'); } catch (_e) { continue; }
+    const close = stat.lastIndexOf(')');
+    if (close < 0) continue;
+    const f = stat.slice(close + 2).split(' ');
+    const ppid = Number(f[1]) || 0;
+    if (!kids.has(ppid)) kids.set(ppid, []);
+    kids.get(ppid).push(pid);
+  }
+  return kids;
+}
+
+// Host footprint PLUS full descendant subtree (zcode-cli + MCP children).
+// In 4.x the host itself sits at ~470MB while 7 workspace zcode-cli processes
+// and their MCP children consume 5+ GB; sampling only the host pid left the
+// guard completely blind to the real memory hog.
+export function sampleHostTreeFootprintMb(pid, kidsIndex = null) {
+  const self = sampleHostFootprintMb(pid);
+  if (!self) return null;
+  const kids = kidsIndex || scanProcChildren();
+  let treeRssMb = self.rssMb;
+  let treeSwapMb = self.swapMb;
+  let childCount = 0;
+  const queue = [...(kids.get(pid) || [])];
+  const seen = new Set([pid]);
+  while (queue.length > 0 && childCount < 1024) {
+    const cur = queue.shift();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const f = sampleHostFootprintMb(cur);
+    if (f) {
+      treeRssMb += f.rssMb;
+      treeSwapMb += f.swapMb;
+      childCount++;
+    }
+    for (const next of kids.get(cur) || []) {
+      if (!seen.has(next)) queue.push(next);
+    }
+  }
+  const treeFootprintMb = treeRssMb + treeSwapMb;
+  return {
+    rssMb: self.rssMb,
+    swapMb: self.swapMb,
+    footprintMb: self.footprintMb,
+    treeRssMb,
+    treeSwapMb,
+    treeFootprintMb,
+    childCount,
+    childrenFootprintMb: Math.max(0, treeFootprintMb - self.footprintMb),
+  };
+}
+
 // Turn the ratio config into the absolute numbers used for decisions, for the
 // machine we are actually running on. `base` is RAM for host RSS (swap does not
 // hold a process's RSS) and RAM+swap for the free-memory floor (a box can be
@@ -176,6 +239,7 @@ export function resolveMemoryThresholds(cfg, system) {
     warnRssMb: pick(cfg.warnRssMbOverride, cfg.warnRssMbFloor, cfg.warnRssPct, ramMb),
     killRssMb: pick(cfg.killRssMbOverride, cfg.killRssMbFloor, cfg.killRssPct, ramMb),
     hardRssMb: pick(cfg.hardRssMbOverride, cfg.hardRssMbFloor, cfg.hardRssPct, ramMb),
+    treeWarnMb: pick(cfg.treeWarnMbOverride, cfg.treeWarnMbFloor ?? 2048, cfg.treeWarnPct ?? 0.20, ramMb),
     minAvailMb: pick(cfg.minAvailMbOverride, cfg.minAvailMbFloor, cfg.availPct, totalMb),
     softAvailMb: pick(cfg.softAvailMbOverride, cfg.softAvailMbFloor, cfg.softAvailPct, totalMb),
   };
@@ -212,14 +276,24 @@ export function collectHostPids(sessions, httpRelays) {
 // thresholds — see sampleHostFootprintMb for why RSS alone under-reports.
 export function decideMemoryAction(state, thresholds) {
   const withFp = (h) => (h && Number.isFinite(h.footprintMb) ? h.footprintMb : (h ? h.rssMb : null));
+  const withTreeFp = (h) => (h && Number.isFinite(h.treeFootprintMb) ? h.treeFootprintMb : withFp(h));
   const hosts = (state.hosts || []).filter((h) => h && Number.isFinite(withFp(h)) && withFp(h) > 0);
-  const none = { action: 'none', pid: null, reason: '', hostRssMb: 0, hostSwapMb: 0, hostFootprintMb: 0 };
+  const none = {
+    action: 'none', pid: null, reason: '',
+    hostRssMb: 0, hostSwapMb: 0, hostFootprintMb: 0,
+    hostTreeFootprintMb: 0, hostChildCount: 0, treePressure: false,
+  };
   if (hosts.length === 0) return none;
 
   const biggest = hosts.reduce((a, b) => (withFp(b) > withFp(a) ? b : a));
+  const biggestTree = hosts.reduce((a, b) => (withTreeFp(b) > withTreeFp(a) ? b : a));
   const fpMb = withFp(biggest);
   const rssMb = Number.isFinite(biggest.rssMb) ? biggest.rssMb : fpMb;
   const swapMb = Number.isFinite(biggest.swapMb) ? biggest.swapMb : Math.max(0, fpMb - rssMb);
+  const treeFpMb = withTreeFp(biggestTree);
+  const treeSelfFpMb = withFp(biggestTree);
+  const childrenFpMb = Math.max(0, treeFpMb - treeSelfFpMb);
+  const childCount = Number.isFinite(biggestTree.childCount) ? biggestTree.childCount : 0;
   const label = 'host footprint=' + fpMb + 'MB (rss ' + rssMb + ' + swap ' + swapMb + ')';
   const memAvailableMb = state.memAvailableMb;
   const swapFreeMb = Number.isFinite(state.swapFreeMb) ? state.swapFreeMb : 0;
@@ -229,7 +303,23 @@ export function decideMemoryAction(state, thresholds) {
   const lastWarnAt = Number.isFinite(state.lastWarnAt) ? state.lastWarnAt : 0;
   const sysKnown = freeMb !== null;
   const cooling = lastReclaimAt > 0 && now - lastReclaimAt < thresholds.cooldownMs;
-  const out = (action, reason) => ({ action, pid: biggest.pid, reason, hostRssMb: rssMb, hostSwapMb: swapMb, hostFootprintMb: fpMb });
+  const treeWarnMb = Number.isFinite(thresholds.treeWarnMb) ? thresholds.treeWarnMb : 2048;
+  // Signal to the caller that idle child processes (zcode-cli + MCPs) should be
+  // pruned proactively — surgical child reaping, never nuking a live host.
+  const treePressure = (childCount > 0 && treeFpMb >= treeWarnMb)
+    || (sysKnown && freeMb < thresholds.softAvailMb && childCount > 0 && childrenFpMb >= 512);
+  const out = (action, reason, target = biggest) => {
+    const tFp = withFp(target);
+    const tRss = Number.isFinite(target.rssMb) ? target.rssMb : tFp;
+    const tSwap = Number.isFinite(target.swapMb) ? target.swapMb : Math.max(0, tFp - tRss);
+    return {
+      action, pid: target.pid, reason,
+      hostRssMb: tRss, hostSwapMb: tSwap, hostFootprintMb: tFp,
+      hostTreeFootprintMb: withTreeFp(target),
+      hostChildCount: Number.isFinite(target.childCount) ? target.childCount : 0,
+      treePressure,
+    };
+  };
 
   // 1) The box is short of memory (incl. swap) and this host is big: reclaim
   //    now. A host already this large is the reason memory is short; the
@@ -247,17 +337,33 @@ export function decideMemoryAction(state, thresholds) {
       'MB with free ' + freeMb + 'MB < ' + thresholds.softAvailMb + 'MB');
   }
 
-  // 3) Log-only warning (never kills).
+  // 3) Log-only warning (never kills): either the host itself or its full
+  //    process tree (zcode-cli + MCPs) crossed its warning line.
   if (fpMb >= thresholds.warnRssMb && now - lastWarnAt >= thresholds.warnRepeatMs) {
     return out('warn', label + ' >= warn ' + thresholds.warnRssMb + 'MB' +
+      (childCount > 0 ? '; tree=' + treeFpMb + 'MB (' + childCount + ' children)' : '') +
       (sysKnown ? '; free=' + freeMb + 'MB' : ''));
   }
+  if (childCount > 0 && treeFpMb >= treeWarnMb && now - lastWarnAt >= thresholds.warnRepeatMs) {
+    return out('warn', 'host tree footprint=' + treeFpMb + 'MB (self ' + treeSelfFpMb + 'MB + ' +
+      childCount + ' children ' + childrenFpMb + 'MB) >= tree warn ' + treeWarnMb + 'MB' +
+      (sysKnown ? '; free=' + freeMb + 'MB' : ''), biggestTree);
+  }
 
-  return none;
+  return { ...none, hostTreeFootprintMb: treeFpMb, hostChildCount: childCount, treePressure };
 }
 
 // Guard instance used by src/server.mjs. Injectable readers keep it testable.
-export function createMemoryGuard({ getHosts, sysReader = sampleSystemMemory, rssReader = null, footprintReader = null, now = Date.now, config = memoryGuardConfig() } = {}) {
+export function createMemoryGuard({
+  getHosts,
+  sysReader = sampleSystemMemory,
+  rssReader = null,
+  footprintReader = null,
+  selfReader = null,
+  includeTree = false,
+  now = Date.now,
+  config = memoryGuardConfig(),
+} = {}) {
   const state = {
     lastWarnAt: 0,
     lastReclaimAt: 0,
@@ -267,8 +373,10 @@ export function createMemoryGuard({ getHosts, sysReader = sampleSystemMemory, rs
     warns: 0,
     lastTickAt: 0,
     lastHosts: [],
+    lastServer: null,
     lastSystem: null,
     lastThresholds: null,
+    lastTreePressure: false,
   };
 
   function snapshot() {
@@ -284,6 +392,7 @@ export function createMemoryGuard({ getHosts, sysReader = sampleSystemMemory, rs
       ratios: {
         availPct: config.availPct, softAvailPct: config.softAvailPct,
         warnRssPct: config.warnRssPct, killRssPct: config.killRssPct, hardRssPct: config.hardRssPct,
+        treeWarnPct: config.treeWarnPct ?? 0.20,
       },
       thresholds: state.lastThresholds,
       machine: sys ? {
@@ -292,7 +401,9 @@ export function createMemoryGuard({ getHosts, sysReader = sampleSystemMemory, rs
         freePct: totalMb ? Math.round((freeMb / totalMb) * 1000) / 10 : null,
       } : null,
       sampleAt: state.lastTickAt || null,
+      server: state.lastServer,
       hosts: state.lastHosts,
+      treePressure: state.lastTreePressure,
       lastAction: state.lastAction,
       lastReason: state.lastReason,
       lastReclaimAt: state.lastReclaimAt || null,
@@ -305,29 +416,48 @@ export function createMemoryGuard({ getHosts, sysReader = sampleSystemMemory, rs
   // `onReclaim({pid, reason, hostRssMb, thresholds})` is called for reclaim
   // decisions only.
   function tick(onReclaim) {
-    if (!config.enabled) return { action: 'none', pid: null, reason: 'disabled', hostRssMb: 0 };
+    if (!config.enabled) return { action: 'none', pid: null, reason: 'disabled', hostRssMb: 0, treePressure: false };
     const t = now();
     let hosts = [];
     try {
       const pids = typeof getHosts === 'function' ? getHosts() : [];
-      // Footprint (RSS + swap) by default. A caller that only has an RSS reader
-      // (or a test double) keeps working: swap is then treated as unknown/0.
+      const kidsIndex = !footprintReader && !rssReader && includeTree && pids.length > 0 ? scanProcChildren() : null;
+      // Footprint (RSS + swap) by default; when includeTree is true, also walk
+      // the host's descendant tree (zcode-cli + MCP children).
       const read = footprintReader
         || (rssReader
           ? (pid) => { const v = rssReader(pid); return Number.isFinite(v) ? { rssMb: v, swapMb: 0, footprintMb: v } : null; }
-          : sampleHostFootprintMb);
+          : (includeTree ? (pid) => sampleHostTreeFootprintMb(pid, kidsIndex) : sampleHostFootprintMb));
       hosts = pids.map((pid) => {
         const f = read(pid);
         if (!f || !Number.isFinite(f.rssMb)) return null;
         const swapMb = Number.isFinite(f.swapMb) ? f.swapMb : 0;
         const footprintMb = Number.isFinite(f.footprintMb) ? f.footprintMb : f.rssMb + swapMb;
-        return { pid, rssMb: f.rssMb, swapMb, footprintMb };
+        const entry = { pid, rssMb: f.rssMb, swapMb, footprintMb };
+        if (Number.isFinite(f.treeFootprintMb)) {
+          entry.treeRssMb = Number.isFinite(f.treeRssMb) ? f.treeRssMb : f.rssMb;
+          entry.treeSwapMb = Number.isFinite(f.treeSwapMb) ? f.treeSwapMb : swapMb;
+          entry.treeFootprintMb = f.treeFootprintMb;
+          entry.childCount = Number.isFinite(f.childCount) ? f.childCount : 0;
+        }
+        return entry;
       }).filter(Boolean);
     } catch (_e) { hosts = []; }
+    let srv = null;
+    try {
+      const rf = selfReader || (includeTree ? () => sampleHostFootprintMb(process.pid) : null);
+      if (rf) {
+        const f = rf();
+        if (f && Number.isFinite(f.rssMb)) {
+          srv = { pid: process.pid, rssMb: f.rssMb, swapMb: f.swapMb || 0, footprintMb: f.footprintMb || f.rssMb };
+        }
+      }
+    } catch (_e) { srv = null; }
     const system = sysReader();
     const thresholds = resolveMemoryThresholds(config, system);
     state.lastTickAt = t;
-    state.lastHosts = hosts.map((h) => ({ pid: h.pid, rssMb: h.rssMb, swapMb: h.swapMb, footprintMb: h.footprintMb }));
+    state.lastServer = srv;
+    state.lastHosts = hosts.map((h) => ({ ...h }));
     state.lastSystem = system;
     state.lastThresholds = thresholds;
     const decision = decideMemoryAction({
@@ -337,6 +467,7 @@ export function createMemoryGuard({ getHosts, sysReader = sampleSystemMemory, rs
       now: t, lastReclaimAt: state.lastReclaimAt, lastWarnAt: state.lastWarnAt,
     }, { ...config, ...thresholds });
     state.lastAction = decision.action;
+    state.lastTreePressure = !!decision.treePressure;
     if (decision.action !== 'none') state.lastReason = decision.reason;
     if (decision.action === 'warn') {
       state.warns++;

@@ -15,7 +15,7 @@
 // All cases use a scripted fake host; no real ZCode runtime, network or API
 // quota is touched. Usage: node scripts/dev/reaper-guard-test.mjs
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -230,9 +230,14 @@ try {
     let health = await (await fetch(base + 'api/health')).json();
     check('B: silent host with a recent CLI DB write is NOT reaped', health.sessions.total === 1, JSON.stringify(health.sessions));
 
+    const oldMs = Date.now() - 60 * 60 * 1000;
     const db2 = new DatabaseSync(dbPath);
-    db2.prepare('UPDATE message SET time_updated=? WHERE id=?').run(Date.now() - 60 * 60 * 1000, 'm1');
+    db2.prepare('UPDATE message SET time_updated=? WHERE id=?').run(oldMs, 'm1');
     db2.close();
+    // Backdate the DB file mtime to match the aged write (latestAgentWriteAt
+    // uses statSync on db.sqlite + db.sqlite-wal instead of scanning tables).
+    const oldDate = new Date(oldMs);
+    utimesSync(dbPath, oldDate, oldDate);
     await sleep(6000);
     health = await (await fetch(base + 'api/health')).json();
     check('B: same host is reaped after the write window lapses', health.sessions.total === 0, JSON.stringify(health.sessions));

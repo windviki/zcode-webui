@@ -95,12 +95,32 @@ export function normalizeBoostMode(v) {
 // The conversation a mode push should target. Best signal: the sessionId
 // inside a renderer→host command envelope (every v4 conversation command
 // carries one; sending a prompt is the clearest "user is working HERE").
-// Cheap prefilter on the raw bytes before any regex work.
+// Pre-allocated byte needles + bounded ASCII slice avoid decoding full
+// multi-KB/MB frames to UTF-8 strings or running regexes on the hot path.
+const CMD_SESSION_NEEDLE = Buffer.from('"sessionId":"sess_');
+const TOPIC_SESSION_NEEDLE = Buffer.from('conversation/sess_');
+
+function isSessionIdChar(b) {
+  // [0-9a-f-]
+  return (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || b === 0x2d;
+}
+
 export function scanCommandSessionId(payload) {
   if (!payload || payload.length < 16 || payload.length > 512 * 1024) return null;
-  if (payload.indexOf('sessionId') < 0) return null;
-  const m = payload.toString('utf8').match(/"sessionId":"(sess_[0-9a-f-]{8,})"/);
-  return m ? m[1] : null;
+  let from = 0;
+  while (from < payload.length) {
+    const idx = payload.indexOf(CMD_SESSION_NEEDLE, from);
+    if (idx < 0) return null;
+    const start = idx + 13; // points at 'sess_'
+    let end = start + 5;    // right after 'sess_'
+    const limit = Math.min(payload.length, start + 128);
+    while (end < limit && isSessionIdChar(payload[end])) end++;
+    if (end - (start + 5) >= 8 && end < payload.length && payload[end] === 0x22 /* '"' */) {
+      return payload.toString('ascii', start, end);
+    }
+    from = idx + 1;
+  }
+  return null;
 }
 
 // Fallback signal: the host streams conversation topic frames
@@ -109,7 +129,18 @@ export function scanCommandSessionId(payload) {
 // prompt since the last host restart.
 export function scanTopicSessionId(payload) {
   if (!payload || payload.length < 16) return null;
-  if (payload.indexOf('conversation/sess_') < 0) return null;
-  const m = payload.toString('utf8').match(/conversation\/(sess_[0-9a-f-]{8,})/);
-  return m ? m[1] : null;
+  let from = 0;
+  while (from < payload.length) {
+    const idx = payload.indexOf(TOPIC_SESSION_NEEDLE, from);
+    if (idx < 0) return null;
+    const start = idx + 13; // points at 'sess_'
+    let end = start + 5;    // right after 'sess_'
+    const limit = Math.min(payload.length, start + 128);
+    while (end < limit && isSessionIdChar(payload[end])) end++;
+    if (end - (start + 5) >= 8) {
+      return payload.toString('ascii', start, end);
+    }
+    from = idx + 1;
+  }
+  return null;
 }
