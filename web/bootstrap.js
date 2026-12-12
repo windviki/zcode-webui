@@ -74,6 +74,29 @@
   }
   startPresence();
 
+  // ---- preload the Aliyun captcha SDK ----
+  // When the upstream coding plan demands security verification (code 3007), the
+  // official renderer mints a fresh param by lazily injecting
+  // https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js into the
+  // page. Loading it *inside* that mint path is a trap on a slow/mobile link:
+  // the host only grants the header refresh 180 s, and a script that neither
+  // loads nor errors leaves the mint pending forever — every later request for
+  // the same provider then coalesces onto that stuck promise and the turn dies
+  // with "Captcha verification request timed out" (2026-12-12 02:55 & 03:12 UTC
+  // incidents, both right after a page reload). Preloading at boot is cheap and
+  // makes the mint pure compute; if the CDN is unreachable we fail early and
+  // visibly instead of mid-turn.
+  try {
+    var CAPTCHA_SDK_URL = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
+    if (typeof window.initAliyunCaptcha !== 'function' && !document.querySelector('script[src="' + CAPTCHA_SDK_URL + '"]')) {
+      var captchaSdk = document.createElement('script');
+      captchaSdk.src = CAPTCHA_SDK_URL;
+      captchaSdk.async = true;
+      captchaSdk.crossOrigin = 'anonymous';
+      document.head.appendChild(captchaSdk);
+    }
+  } catch (e) { /* the captcha SDK is best effort */ }
+
   // ---- browser-side diagnostics: forward errors to the server log + visible banner ----
   // Banner rules (learned the hard way): it floats over the bottom-left of the
   // app, so it must NEVER take pointer events — a collapsed sidebar section
