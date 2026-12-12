@@ -284,12 +284,12 @@ zcode-webui upgrade --yes --restart    # 非交互，并在前后自动停/启�
 > smoke、headless 界面启动、守卫自检全部通过。这是**最后一个有分平台组件清单**的版本；3.16+
 > 必须走下面的整包安装路径，组件式升级器的 `SHIM_MAX_SUPPORTED` 也刻意停在 3.15.3。
 >
-> **4.0.0 已适配并部署**（2026-11-23）：官方 4.0 仍是 3.16 的整包布局，现有垫片只需补 4 个
-> `window.zcode.*` API 桩；沙箱的 smoke、headless UI、设置页、真实 agent 回合和守卫自检全部通过。
-> 本机当前部署为 **4.0.0**（渲染层 + `~/.zcode/server-4.0`）；上一版 **3.17.2** 的渲染层
-> （`vendor/renderer.bak-3.17.2-*`）与运行时（`~/.zcode/server-3.17`）保留作回滚点，
-> 更早的 3.12.3/3.14.3/3.15.3/3.16.3 备份已于 2026-11-23 清理。细节见
-> `docs/upgrade-4.0-2026-11-23.md`。
+> **4.1.2 已适配并部署**（2026-12-01）：官方 4.1 仍是 3.16 的整包布局，现有垫片补了 5 个
+> 浏览器扩展/预览相关的 `window.zcode.*` API 桩；三个运行时补丁全部命中。沙箱与生产的 smoke、
+> headless UI、设置页、真实 GLM-5.4 回合和守卫自检全部通过。本机当前部署为 **4.1.2**
+> （渲染层 + `~/.zcode/server-4.1`）；上一版 **4.0.0** 的渲染层
+> （`vendor/renderer.bak-4.0.0-20261201-161138`）与运行时（`~/.zcode/server-4.0`）保留作回滚点。
+> 细节见 `docs/upgrade-4.1.2-2026-12-01.md`。
 
 ### ZCode 3.16+（新运行时布局）
 
@@ -301,26 +301,26 @@ zcode-webui upgrade --yes --restart    # 非交互，并在前后自动停/启�
 | `zcode-server.cjs`（≤ 3.15） | 子进程 stdio + 13 字节帧（沿用原路径） |
 | `app/out/host/index.js`（≥ 3.16） | `child_process.fork` + `process.parentPort` 控制面 + 转交的 MessagePort 承载协议 payload（`src/port-shim.mjs`） |
 
-从官方整包安装 4.0（或任意 3.16+）到**独立目录**（不动现有运行时）：
+从官方整包安装 4.1.2（或任意 3.16+）到**独立目录**（不动现有运行时）：
 
 ```bash
-./scripts/install-316.sh ~/Downloads/ZCode-4.0.0-linux-x64.deb --renderer
-# 运行时落在 ~/.zcode/server-4.0，旧渲染层保留为 vendor/renderer.bak-<版本>-<时间戳>
+./scripts/install-316.sh ~/Downloads/ZCode-4.1.2-linux-x64.deb --dest ~/.zcode/server-4.1 --renderer
+# 运行时落在 ~/.zcode/server-4.1，旧渲染层保留为 vendor/renderer.bak-<版本>-<时间戳>
 
 # 3.16+ 运行时补丁（每个都幂等、写前备份、可 --revert；装完必须重跑）
 for p in patch-316-refresh patch-316-balance-cache patch-316-browser-ctx; do
-  node scripts/$p.mjs ~/.zcode/server-4.0
+  node scripts/$p.mjs ~/.zcode/server-4.1
 done
 
 # 试跑（只影响这一次服务进程）：
-ZCODE_SERVER_RUNTIME_ROOT=~/.zcode/server-4.0 ./zcode-service.sh restart
+ZCODE_SERVER_RUNTIME_ROOT=~/.zcode/server-4.1 ./zcode-service.sh restart
 # 回滚：unset 该变量再 restart
 ```
 
 确认稳定后再切成默认（保留旧目录随时可切回）：
 
 ```bash
-ln -sfn ~/.zcode/server-4.0 ~/.zcode/server
+ln -sfn ~/.zcode/server-4.1 ~/.zcode/server
 ./zcode-service.sh restart
 ```
 
@@ -330,8 +330,8 @@ ln -sfn ~/.zcode/server-4.0 ~/.zcode/server
 
 ### 仓库内一键更新（git 部署 / 本机）
 
-> 仅适用于 **≤ 3.15.3**（最后一版有分平台组件清单）。3.16+（含 4.0）官方不再发布组件 manifest，
-> 请用上面的 `install-316.sh` 整包路径；`zcode-update.sh` 的自动目标会停在 3.15.3，不要用它升 4.0。
+> 仅适用于 **≤ 3.15.3**（最后一版有分平台组件清单）。3.16+（含 4.x）官方不再发布组件 manifest，
+> 请用上面的 `install-316.sh` 整包路径；`zcode-update.sh` 的自动目标会停在 3.15.3，不要用它升 4.x。
 
 ```bash
 ./zcode-update.sh              # 探测最新版本 → 拉包解包 → 原子替换 → 重启 → 校验（失败自动回滚）

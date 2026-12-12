@@ -256,12 +256,12 @@ Note: `upgrade` updates the official components only; upgrade zcode-webui itself
 > per-platform component manifest**; 3.16+ must use the full-installer path below, and
 > `SHIM_MAX_SUPPORTED` intentionally stays at 3.15.3.
 >
-> **4.0.0 supported and deployed** (2026-11-23): 4.0 still uses the 3.16 bundled-host layout, so the
-> existing shim only needed four extra `window.zcode.*` stubs; sandbox smoke, headless UI, settings page,
-> a real agent turn and the guard checks all passed. This deployment now runs **4.0.0** (renderer +
-> `~/.zcode/server-4.0`), with **3.17.2** kept as the rollback point
-> (`vendor/renderer.bak-3.17.2-*` and `~/.zcode/server-3.17`). Older 3.12.3/3.14.3/3.15.3/3.16.3
-> backups were pruned on 2026-11-23. Details: `docs/upgrade-4.0-2026-11-23.md`.
+> **4.1.2 supported and deployed** (2026-12-01): 4.1 still uses the 3.16 bundled-host layout. The shim
+> adds five browser-extension/preview `window.zcode.*` stubs, and all three runtime patch anchors match.
+> Sandbox and production smoke, headless UI, settings, a real GLM-5.4 turn and guard checks all passed.
+> This deployment runs **4.1.2** (renderer + `~/.zcode/server-4.1`), with **4.0.0** kept as the rollback
+> point (`vendor/renderer.bak-4.0.0-20261201-161138` and `~/.zcode/server-4.0`). Details:
+> `docs/upgrade-4.1.2-2026-12-01.md`.
 
 ### ZCode 3.16+ (bundled-host layout)
 
@@ -274,23 +274,23 @@ them by **layout**, not by version string:
 | `zcode-server.cjs` (≤ 3.15) | child-process stdio with 13-byte frames |
 | `app/out/host/index.js` (≥ 3.16) | `child_process.fork` + `process.parentPort` control plane + a transferred MessagePort for protocol payload |
 
-Install 4.0 (or any 3.16+) into a **separate directory**, leaving the current runtime untouched:
+Install 4.1.2 (or any 3.16+) into a **separate directory**, leaving the current runtime untouched:
 
 ```bash
-./scripts/install-316.sh ~/Downloads/ZCode-4.0.0-linux-x64.deb --renderer
-# runtime: ~/.zcode/server-4.0; previous renderer kept as vendor/renderer.bak-<version>-<timestamp>
+./scripts/install-316.sh ~/Downloads/ZCode-4.1.2-linux-x64.deb --dest ~/.zcode/server-4.1 --renderer
+# runtime: ~/.zcode/server-4.1; previous renderer kept as vendor/renderer.bak-<version>-<timestamp>
 
 # 3.16+ runtime patches (idempotent, backup before write, --revert supported; re-run after every install)
 for p in patch-316-refresh patch-316-balance-cache patch-316-browser-ctx; do
-  node scripts/$p.mjs ~/.zcode/server-4.0
+  node scripts/$p.mjs ~/.zcode/server-4.1
 done
 
 # trial run (this process only):
-ZCODE_SERVER_RUNTIME_ROOT=~/.zcode/server-4.0 ./zcode-service.sh restart
+ZCODE_SERVER_RUNTIME_ROOT=~/.zcode/server-4.1 ./zcode-service.sh restart
 # rollback: unset the variable and restart
 
 # switch permanently once verified:
-ln -sfn ~/.zcode/server-4.0 ~/.zcode/server
+ln -sfn ~/.zcode/server-4.1 ~/.zcode/server
 ./zcode-service.sh restart
 ```
 
@@ -301,9 +301,9 @@ schema before rolling back. `/api/health` reports the active transport in `runti
 
 ### One-command update (git checkout / local deployment)
 
-> Applies only to **≤ 3.15.3** (the last release with a component manifest). 3.16+ (including 4.0)
+> Applies only to **≤ 3.15.3** (the last release with a component manifest). 3.16+ (including 4.x)
 > publishes no component manifest — use the `install-316.sh` path above;
-> `zcode-update.sh` stops at 3.15.3 on purpose and must not be used to install 4.0.
+> `zcode-update.sh` stops at 3.15.3 on purpose and must not be used to install 4.x.
 
 ```bash
 ./zcode-update.sh              # detect → download → unpack → atomic swap → restart → verify (auto-rollback)
