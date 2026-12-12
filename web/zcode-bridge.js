@@ -244,7 +244,7 @@
   function setUpdateState(s) {
     updateState = s || { kind: 'idle' };
     for (var i = 0; i < updateListeners.length; i++) {
-      try { updateListeners[i](s); } catch (e) { /* ignore */ }
+      try { updateListeners[i](updateState); } catch (e) { /* ignore */ }
     }
   }
   function showUpdate(j) {
@@ -322,6 +322,9 @@
     var label = el.getAttribute && el.getAttribute('aria-label');
     if (label && PIN_LABELS.indexOf(label.trim()) >= 0) return true;
     if (el.getAttribute && el.getAttribute('data-testid') === 'pin-button') return true;
+    // Pin buttons / menu items are tiny leaf controls; skip textContent on large
+    // containers so focusin on a chat pane never concatenates megabytes of text.
+    if (el.childElementCount > 4) return false;
     var txt = (el.textContent || '').trim();
     for (var i = 0; i < PIN_LABELS.length; i++) if (txt === PIN_LABELS[i]) return true;
     return false;
@@ -427,9 +430,15 @@
   function findAllowOnceButton() {
     var btns = document.querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
-      var t = (btns[i].innerText || '').replace(/\s+/g, '');
+      // textContent avoids forcing synchronous layout/style recalc on every button
+      // (innerText over 200+ buttons in a 4k-node DOM causes layout thrash).
+      var raw = btns[i].textContent || '';
+      if (raw.indexOf('允许') < 0) continue;
+      var t = raw.replace(/\s+/g, '');
       // matches "1.\n允许\n仅允许这一次"; excludes 始终允许… / 允许本会话
-      if (t.indexOf('允许仅允许这一次') >= 0 && t.indexOf('始终') < 0 && t.indexOf('本会话') < 0) return btns[i];
+      if (t.indexOf('允许仅允许这一次') >= 0 && t.indexOf('始终') < 0 && t.indexOf('本会话') < 0) {
+        if (btns[i].offsetParent !== null) return btns[i];
+      }
     }
     return null;
   }
@@ -443,7 +452,7 @@
   function officialPickerMode() {
     try {
       var b = document.querySelector('button[aria-label="切换模式"]');
-      var t = b ? (b.innerText || '').trim() : '';
+      var t = b ? (b.textContent || '').trim() : '';
       if (t === '完全访问') return 'yolo';
       if (t === '自动编辑') return 'edit';
       if (t === '计划模式') return 'plan';
@@ -517,8 +526,16 @@
   // default CmdOrCtrl+B; the renderer's keyboard kernel listens on window in
   // the capture phase and does not check isTrusted), so both directions work.
   var sidebarBtn = null;
+  var cachedSidebarEl = null;
+  var lastSidebarHidden = null;
+  function getSidebarEl() {
+    if (cachedSidebarEl && cachedSidebarEl.isConnected) return cachedSidebarEl;
+    cachedSidebarEl = document.querySelector('[data-workspace-sidebar-panel]');
+    if (cachedSidebarEl) attachSidebarObserver(cachedSidebarEl);
+    return cachedSidebarEl;
+  }
   function sidebarHidden() {
-    var el = document.querySelector('[data-workspace-sidebar-panel]');
+    var el = getSidebarEl();
     // hidden state applies the `opacity-0` utility class (plus pointer-events-none)
     return !!(el && el.classList && el.classList.contains('opacity-0'));
   }
@@ -531,11 +548,14 @@
       }));
     } catch (e) { return false; }
     try { console.info('[zcode-webui] sidebar toggle dispatched (official CmdOrCtrl+B path)'); } catch (e) { /* ignore */ }
+    setTimeout(renderSidebarButton, 60);
     return true;
   }
   function renderSidebarButton() {
     if (!sidebarBtn) return;
     var hidden = sidebarHidden();
+    if (hidden === lastSidebarHidden) return;
+    lastSidebarHidden = hidden;
     sidebarBtn.className = 'zwebui-sidebar' + (hidden ? ' hint' : '');
     sidebarBtn.__lbl.textContent = hidden ? '◧ 展开侧栏' : '◧ 侧栏';
     sidebarBtn.title = hidden
@@ -556,10 +576,62 @@
   var BOOST_POS_KEY = 'zwebui-mode-boost-pos';
   var boostDragged = false;
   var boostPanel = null;
+  var boostPosX = 0;
+  var boostPosY = 0;
+  var cachedAnchorEl = null;
+  var anchorResizeObserver = null;
+  var sidebarClassObserver = null;
+  var observedSidebarEl = null;
+  var observedAnchorEl = null;
+  var boostLayoutRaf = 0;
+
+  function scheduleBoostLayout() {
+    if (boostLayoutRaf || !boostPanel || document.hidden) return;
+    boostLayoutRaf = requestAnimationFrame(function () {
+      boostLayoutRaf = 0;
+      if (!boostPanel) return;
+      if (!boostDragged) dockBoost();
+      else placeBoost(boostPosX, boostPosY);
+    });
+  }
+  function attachSidebarObserver(el) {
+    if (!el || observedSidebarEl === el || typeof MutationObserver !== 'function') return;
+    try {
+      if (!sidebarClassObserver) {
+        sidebarClassObserver = new MutationObserver(function () {
+          renderSidebarButton();
+          if (!boostDragged) scheduleBoostLayout();
+        });
+      } else {
+        sidebarClassObserver.disconnect();
+      }
+      observedSidebarEl = el;
+      sidebarClassObserver.observe(el, { attributes: true, attributeFilter: ['class'] });
+    } catch (e) { /* ignore */ }
+  }
+  function attachAnchorObserver(el) {
+    if (!el || observedAnchorEl === el || typeof ResizeObserver !== 'function') return;
+    try {
+      if (!anchorResizeObserver) {
+        anchorResizeObserver = new ResizeObserver(function () {
+          if (!boostDragged) scheduleBoostLayout();
+        });
+      } else {
+        anchorResizeObserver.disconnect();
+      }
+      observedAnchorEl = el;
+      anchorResizeObserver.observe(el);
+    } catch (e) { /* ignore */ }
+  }
 
   function boostAnchorRect() {
-    var el = document.querySelector('.chat-composer-input-surface')
-      || document.querySelector('[data-testid="v4-composer-input"]');
+    var el = cachedAnchorEl;
+    if (!el || !el.isConnected) {
+      el = document.querySelector('.chat-composer-input-surface')
+        || document.querySelector('[data-testid="v4-composer-input"]');
+      cachedAnchorEl = el;
+      if (el) attachAnchorObserver(el);
+    }
     if (!el) return null;
     var r = el.getBoundingClientRect();
     return r.width >= 60 ? r : null;
@@ -569,20 +641,22 @@
     var r = boostAnchorRect();
     var vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
     var w = boostPanel.offsetWidth || 120, h = boostPanel.offsetHeight || 30;
-    if (!r) return { x: vw - w - 16, y: vh - h - 72 };
+    if (!r) return { x: vw - w - 16, y: vh - h - 72, w: w, h: h };
     var x = r.right + 10, y = r.top + 2;
     if (x + w > vw - 8) {                 // narrow viewport: no room outside the edge —
       x = Math.max(8, r.right - w);       // sit above the composer's right corner instead
       y = r.top - h - 8;
       if (y < 8) { x = r.right + 10; y = r.top + 2; }
     }
-    return { x: x, y: y };
+    return { x: x, y: y, w: w, h: h };
   }
-  function placeBoost(x, y) {
+  function placeBoost(x, y, knownW, knownH) {
     var vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
-    var w = boostPanel.offsetWidth || 120, h = boostPanel.offsetHeight || 30;
+    var w = knownW || boostPanel.offsetWidth || 120, h = knownH || boostPanel.offsetHeight || 30;
     x = Math.min(Math.max(4, x), Math.max(4, vw - w - 4));
     y = Math.min(Math.max(4, y), Math.max(4, vh - h - 4));
+    boostPosX = x;
+    boostPosY = y;
     var ls = Math.round(x) + 'px', ts = Math.round(y) + 'px';
     if (boostPanel.style.left !== ls) boostPanel.style.left = ls;   // no-op writes keep the node
     if (boostPanel.style.top !== ts) boostPanel.style.top = ts;     // stable for playwright checks
@@ -595,7 +669,7 @@
     } catch (e) { /* ignore */ }
     return null;
   }
-  function dockBoost() { var b = boostBerth(); placeBoost(b.x, b.y); }
+  function dockBoost() { var b = boostBerth(); placeBoost(b.x, b.y, b.w, b.h); }
 
   function makeBoostChip(cls) {
     var chip = document.createElement('button');
@@ -647,13 +721,19 @@
       var saved = savedBoostPos();
       if (saved) { boostDragged = true; placeBoost(saved.x, saved.y); }
       else dockBoost();
-      // keep the berth (or the clamped custom spot) correct as the layout moves
+      // Event-driven updates on resize / visibility, plus a low-frequency
+      // visible-only fallback (1500ms) for initial mount or flex shifts that do
+      // not change the composer's own box size. Replaces the old 500ms loop that
+      // forced synchronous layout twice a second even while hidden/streaming.
+      window.addEventListener('resize', scheduleBoostLayout, { passive: true });
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) { renderSidebarButton(); scheduleBoostLayout(); }
+      });
       setInterval(function () {
-        if (!boostPanel) return;
+        if (!boostPanel || document.hidden) return;
+        if (!cachedSidebarEl || !cachedSidebarEl.isConnected) renderSidebarButton();
         if (!boostDragged) dockBoost();
-        else placeBoost(parseFloat(boostPanel.style.left) || 0, parseFloat(boostPanel.style.top) || 0);
-        renderSidebarButton();          // label follows the official visibility state
-      }, 500);
+      }, 1500);
     } catch (e) { boostPanel = null; }
   }
   // Pointer-based drag on the whole panel; a press-release without a 5px move
@@ -719,6 +799,7 @@
   function setBoost(next, userAction) {
     boostOn = !!next;
     try { localStorage.setItem(BOOST_KEY, boostOn ? 'yolo' : ''); } catch (e) { /* ignore */ }
+    syncBoostObserver();
     renderBoostButton();
     var mode = boostOn ? 'yolo' : officialPickerMode();
     postModeBoost(mode).then(function (r) {
@@ -737,21 +818,41 @@
   }
 
   // Auto-allow while ON: covers cards raised inside the sub-second window
-  // before the agent applies the pushed mode. Throttled body observer.
+  // before the agent applies the pushed mode. Observe document.body ONLY while
+  // boostOn is true — disconnecting when OFF eliminates all MutationObserver
+  // overhead during high-throughput streaming (100-500 frames/s).
   var boostScanTimer = 0;
-  function scheduleBoostScan() {
+  var boostObserver = null;
+  function scheduleBoostScan(mutations) {
     if (!boostOn || boostScanTimer) return;
+    if (mutations && mutations.length) {
+      var hasAdded = false;
+      for (var i = 0; i < mutations.length; i++) {
+        if (mutations[i].addedNodes && mutations[i].addedNodes.length) { hasAdded = true; break; }
+      }
+      if (!hasAdded) return;
+    }
     boostScanTimer = setTimeout(function () {
       boostScanTimer = 0;
       if (boostOn) autoAllowPendingCard('observer');
     }, 350);
   }
+  function syncBoostObserver() {
+    if (!boostOn) {
+      if (boostScanTimer) { clearTimeout(boostScanTimer); boostScanTimer = 0; }
+      if (boostObserver) { try { boostObserver.disconnect(); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (!document.body || typeof MutationObserver !== 'function') return;
+    try {
+      if (!boostObserver) boostObserver = new MutationObserver(scheduleBoostScan);
+      boostObserver.observe(document.body, { childList: true, subtree: true });
+    } catch (e) { /* ignore */ }
+  }
   function installModeBoost() {
     var boot = function () {
       ensureBoostPanel();
-      try {
-        new MutationObserver(scheduleBoostScan).observe(document.body, { childList: true, subtree: true });
-      } catch (e) { /* ignore */ }
+      syncBoostObserver();
       if (boostOn) autoAllowPendingCard('page-load');
     };
     if (document.body) boot();
@@ -1029,11 +1130,23 @@
       return Promise.reject(new Error('preinstalled tools are not managed by zcode-webui'));
     },
     setReplyLanguage: ok,
-    onPreinstalledToolsState: unsub
+    onPreinstalledToolsState: unsub,
+    // ---- 4.1 API surface ---------------------------------------------------
+    // Chrome/Edge extension management needs the desktop browser bridge. Report
+    // it as unavailable instead of resolving undefined: the settings page reads
+    // `status.browsers`, `status.listening` and `status.extensionDirectory`.
+    getChromeExtensionBridgeStatus: val({ listening: false, browsers: [], extensionDirectory: '' }),
+    onChromeExtensionBridgeStatusChanged: unsub,
+    openChromeExtensionDirectory: val({ success: false, error: 'not supported in zcode-webui' }),
+    openBrowserExtensionsPage: val({ result: 'failed', error: 'not supported in zcode-webui' }),
+    resolveBrowserPreviewSource: val(null)
   };
 
   // Every "onXxx" channel becomes a subscribe helper returning an unsubscribe fn.
+  // Cache logging wrappers while callLog < 40 and return the raw function once
+  // the boot log is full, avoiding a fresh closure allocation on every access.
   var callLog = [];
+  var wrappedCache = Object.create(null);
   var target = new Proxy(api, {
     get: function (t, prop) {
       if (typeof prop !== 'string') return undefined;
@@ -1045,15 +1158,19 @@
         wrapped = String(prop).indexOf('on') === 0 ? unsub : ok;
         t[prop] = wrapped;
       }
-      if (typeof wrapped === 'function') {
-        return function () {
+      if (typeof wrapped !== 'function') return wrapped;
+      if (callLog.length >= 40) return wrapped;
+      var cached = wrappedCache[prop];
+      if (!cached) {
+        cached = function () {
           if (callLog.length < 40) callLog.push(prop + '(' + Array.prototype.map.call(arguments, function (a) { try { return JSON.stringify(a); } catch (e) { return String(a); } }).join(',').slice(0, 120) + ')');
           return wrapped.apply(this, arguments);
         };
+        wrappedCache[prop] = cached;
       }
-      return wrapped;
+      return cached;
     },
-    set: function (t, prop, v) { t[prop] = v; return true; }
+    set: function (t, prop, v) { t[prop] = v; delete wrappedCache[prop]; return true; }
   });
   window.__zb_bridge_calls = callLog;
 

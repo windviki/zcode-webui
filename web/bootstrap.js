@@ -39,10 +39,17 @@
   // a failed presence request must never surface as an error banner.
   var PRESENCE_EVERY_MS = 45000;
   var PRESENCE_FROZEN_MS = 12 * 60 * 60 * 1000;
+  var PRESENCE_MIN_GAP_MS = 3000;
   var presenceTimer = 0;
   var presenceClosed = false;
-  function postPresence(closing, ttlMs) {
+  var lastPresenceAt = 0;
+  function postPresence(closing, ttlMs, force) {
     if (presenceClosed && !closing) return;
+    var now = Date.now();
+    // Deduplicate back-to-back visibilitychange + focus + pageshow bursts;
+    // closing beacons, freeze leases, and explicit test hooks always go out.
+    if (!closing && !(ttlMs > 0) && !force && lastPresenceAt && now - lastPresenceAt < PRESENCE_MIN_GAP_MS) return;
+    lastPresenceAt = now;
     try {
       var body = {
         tab: TAB_ID,
@@ -62,19 +69,19 @@
   // the lease long enough for a phone tab that the OS freezes for hours; the
   // next normal heartbeat (resume/visible) shortens it again. A really closed
   // tab sends closing=true from pagehide, so this long lease is only a fallback.
-  function holdPresenceForFreeze() { postPresence(false, PRESENCE_FROZEN_MS); }
+  function holdPresenceForFreeze() { postPresence(false, PRESENCE_FROZEN_MS, true); }
   try {
     document.addEventListener('freeze', holdPresenceForFreeze);
-    document.addEventListener('resume', function () { postPresence(false); });
+    document.addEventListener('resume', function () { postPresence(false, 0, true); });
   } catch (e) { /* Page Lifecycle API not available */ }
   function startPresence() {
-    postPresence(false);
+    postPresence(false, 0, true);
     if (presenceTimer) return;
     presenceTimer = setInterval(function () { postPresence(false); }, PRESENCE_EVERY_MS);
   }
   startPresence();
 
-  // ---- preload the Aliyun captcha SDK ----
+  // ---- preload the Aliyun captcha SDK (deferred / non-blocking) ----
   // When the upstream coding plan demands security verification (code 3007), the
   // official renderer mints a fresh param by lazily injecting
   // https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js into the
@@ -83,19 +90,44 @@
   // loads nor errors leaves the mint pending forever — every later request for
   // the same provider then coalesces onto that stuck promise and the turn dies
   // with "Captcha verification request timed out" (2026-12-12 02:55 & 03:12 UTC
-  // incidents, both right after a page reload). Preloading at boot is cheap and
-  // makes the mint pure compute; if the CDN is unreachable we fail early and
-  // visibly instead of mid-turn.
-  try {
+  // incidents, both right after a page reload). Deferring the preload until
+  // after page load / idle keeps first-paint and window.onload completely
+  // unblocked when o.alicdn.com is slow or unreachable, while still warming the
+  // SDK seconds before any turn can hit 3007. On error, remove the dead <script>
+  // node so the renderer can retry cleanly later if connectivity returns.
+  (function scheduleCaptchaPreload() {
     var CAPTCHA_SDK_URL = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
-    if (typeof window.initAliyunCaptcha !== 'function' && !document.querySelector('script[src="' + CAPTCHA_SDK_URL + '"]')) {
-      var captchaSdk = document.createElement('script');
-      captchaSdk.src = CAPTCHA_SDK_URL;
-      captchaSdk.async = true;
-      captchaSdk.crossOrigin = 'anonymous';
-      document.head.appendChild(captchaSdk);
+    var injected = false;
+    function inject() {
+      if (injected) return;
+      injected = true;
+      try {
+        if (typeof window.initAliyunCaptcha === 'function' || document.querySelector('script[src="' + CAPTCHA_SDK_URL + '"]')) return;
+        var captchaSdk = document.createElement('script');
+        captchaSdk.src = CAPTCHA_SDK_URL;
+        captchaSdk.async = true;
+        captchaSdk.defer = true;
+        captchaSdk.crossOrigin = 'anonymous';
+        captchaSdk.onerror = function () {
+          try { if (captchaSdk.parentNode) captchaSdk.parentNode.removeChild(captchaSdk); } catch (e) { /* ignore */ }
+        };
+        (document.head || document.documentElement).appendChild(captchaSdk);
+      } catch (e) { /* the captcha SDK is best effort */ }
     }
-  } catch (e) { /* the captcha SDK is best effort */ }
+    function queueIdle() {
+      try {
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(inject, { timeout: 4000 });
+        } else {
+          setTimeout(inject, 1500);
+        }
+      } catch (e) { setTimeout(inject, 1500); }
+    }
+    try {
+      if (document.readyState === 'complete') queueIdle();
+      else window.addEventListener('load', queueIdle, { once: true });
+    } catch (e) { /* ignore */ }
+  })();
 
   // ---- browser-side diagnostics: forward errors to the server log + visible banner ----
   // Banner rules (learned the hard way): it floats over the bottom-left of the
@@ -108,7 +140,8 @@
   var lastDelivered = [];
   var bannerTimer = 0;
   var BANNER_NOISE = [
-    'ResizeObserver loop completed',   // browser layout noise, always benign
+    'ResizeObserver loop completed',       // browser layout noise, always benign
+    'ResizeObserver loop limit exceeded',  // Safari/older Chromium equivalent
   ];
   function bannerEl() {
     var el = document.getElementById('zcode-webui-error');
@@ -132,6 +165,10 @@
     if (lastDelivered.length > 4) lastDelivered.shift();
   }
   function report(kind, message, stack) {
+    var msg = String(message || '');
+    for (var i = 0; i < BANNER_NOISE.length; i++) {
+      if (msg.indexOf(BANNER_NOISE[i]) >= 0) return;   // benign layout noise: skip log + budget
+    }
     if (reported++ > 12) return;
     var extra = ' [transport=' + mode + '] [lastDelivered: ' + lastDelivered.join(' | ') + ']';
     try {
@@ -139,14 +176,10 @@
       fetch('api/log', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ href: window.location.href, kind: kind, message: message + extra, stack: stack || '' }),
+        body: JSON.stringify({ href: window.location.href, kind: kind, message: msg + extra, stack: stack || '' }),
         keepalive: true
       }).catch(function () { /* ignore */ });
     } catch (e) { /* ignore */ }
-    var msg = String(message || '');
-    for (var i = 0; i < BANNER_NOISE.length; i++) {
-      if (msg.indexOf(BANNER_NOISE[i]) >= 0) return;   // log-only, no banner
-    }
     try {
       var el = bannerEl();
       if (el.querySelector('button')) return;          // an active notice outranks this line
@@ -169,6 +202,7 @@
     var orig = console.error;
     console.error = function () {
       orig.apply(console, arguments);
+      if (reported > 12) return;
       var msg = Array.prototype.map.call(arguments, function (a) { try { return typeof a === 'string' ? a : JSON.stringify(a); } catch (e) { return String(a); } }).join(' ');
       report('console.error', msg.slice(0, 500));
     };
@@ -271,6 +305,7 @@
     if (pushInfo) updateBackground(pushInfo);
     if (bgTimer) return;
     bgTimer = setInterval(function () {
+      if (document.visibilityState === 'hidden') return;
       fetch('api/background?tab=' + encodeURIComponent(TAB_ID)).then(function (r) { return r.json(); }).then(updateBackground).catch(function () {});
     }, 45000);
   }
@@ -357,6 +392,8 @@
   // Cost per frame: a handful of counter increments. Cost per 30s: one 6s rAF
   // window (20% duty cycle). No layout reads, no string building until report.
   var PERF_REPORT_MS = Math.max(Number((cfg && cfg.perfIntervalMs)) || 30000, 5000);
+  var PERF_VISIBLE_IDLE_MS = 120000;
+  var PERF_HIDDEN_IDLE_MS = 300000;
   var PERF_RAF_WINDOW_MS = 6000;
   var perf = {
     at: Date.now(),
@@ -378,28 +415,45 @@
     // 60 one-second buckets for frames/bytes (peak rate + last-minute totals)
     buckets: [],
   };
+  var HEX_LUT = [];
+  for (var _hi = 0; _hi < 256; _hi++) HEX_LUT[_hi] = (_hi < 16 ? '0' : '') + _hi.toString(16);
+  function frameHex(u8) {
+    if (!u8 || !u8.length) return '';
+    var n = u8.length < 8 ? u8.length : 8;
+    var s = '';
+    for (var i = 0; i < n; i++) s += HEX_LUT[u8[i]];
+    return s;
+  }
   function perfBucket(now) {
     var s = Math.floor(now / 1000);
     var b = perf.buckets[s % 60];
-    if (!b || b.sec !== s) { b = { sec: s, frames: 0, bytes: 0 }; perf.buckets[s % 60] = b; }
+    if (!b || b.sec !== s) { b = { sec: s, frames: 0, bytes: 0, outFrames: 0 }; perf.buckets[s % 60] = b; }
     return b;
   }
   // one inbound frame as delivered to the renderer (called from the ws handler
-  // and from the http frame parser)
-  function perfIn(bytes, firstByte, hex) {
+  // and from the http frame parser). Must run BEFORE deliverToRenderer() which
+  // transfers u8.buffer. Hex prefix is computed lazily ONLY for rare max/top-5
+  // frames instead of on every frame (up to 500+/s during streaming).
+  function perfIn(bytes, firstByte, u8OrHex) {
+    var n = bytes || 0;
     perf.inFrames++;
-    perf.inBytes += bytes || 0;
+    perf.inBytes += n;
     perf.totInFrames++;
-    perf.totInBytes += bytes || 0;
-    if (!hex) { hex = ''; for (var i = 0; i < Math.min(bytes || 0, 8); i++) hex += '..'; }
-    if ((bytes || 0) > perf.maxFrame) { perf.maxFrame = bytes || 0; perf.maxFrameHex = hex || ''; }
-    if (perf.topFrames.length < 5 || (bytes || 0) > perf.topFrames[perf.topFrames.length - 1].bytes) {
-      perf.topFrames.push({ bytes: bytes || 0, hex: hex || '', t: Date.now() });
-      perf.topFrames.sort(function (a, b) { return b.bytes - a.bytes; });
-      if (perf.topFrames.length > 5) perf.topFrames.length = 5;
+    perf.totInBytes += n;
+    var now = Date.now();
+    var needMax = n > perf.maxFrame;
+    var needTop = perf.topFrames.length < 5 || n > perf.topFrames[perf.topFrames.length - 1].bytes;
+    if (needMax || needTop) {
+      var hex = typeof u8OrHex === 'string' ? u8OrHex : frameHex(u8OrHex);
+      if (needMax) { perf.maxFrame = n; perf.maxFrameHex = hex; }
+      if (needTop) {
+        perf.topFrames.push({ bytes: n, hex: hex, t: now });
+        perf.topFrames.sort(function (a, b) { return b.bytes - a.bytes; });
+        if (perf.topFrames.length > 5) perf.topFrames.length = 5;
+      }
     }
-    var b = perfBucket(Date.now());
-    b.frames++; b.bytes += bytes || 0;
+    var b = perfBucket(now);
+    b.frames++; b.bytes += n;
     if (typeof firstByte === 'number') perf.types[firstByte] = (perf.types[firstByte] || 0) + 1;
   }
   function perfOut(bytes) {
@@ -528,7 +582,15 @@
   }
   function perfReport(force) {
     var now = Date.now();
-    if (!force && perfLastTick && now - perfLastTick < PERF_REPORT_MS - 1000) return;
+    if (!force && perfLastTick) {
+      var elapsed = now - perfLastTick;
+      if (elapsed < PERF_REPORT_MS - 1000) return;
+      var quiet = perf.inFrames <= 2 && perf.outFrames <= 2 && perf.longTasks === 0;
+      // Avoid waking background/idle tabs every 30s to walk the DOM and POST
+      // empty perf lines to /api/log; keep a slow heartbeat when idle.
+      if (document.hidden && quiet && elapsed < PERF_HIDDEN_IDLE_MS) return;
+      if (!document.hidden && perf.inFrames === 0 && perf.outFrames === 0 && perf.longTasks === 0 && elapsed < PERF_VISIBLE_IDLE_MS) return;
+    }
     perfLastTick = now;
     perf.reports++;
     var s = perfSnapshot();
@@ -557,15 +619,18 @@
     } catch (e) { /* ignore */ }
     // keep the counters bounded: rates are windowed by the buckets, totals are
     // per-report-interval so the numbers describe "now", not "since load"
-    var carryIn = perf.inFrames, carryOut = perf.outFrames;
+    var carryIn = perf.inFrames, carryOut = perf.outFrames, carryLong = perf.longTasks;
     perf.inFrames = 0; perf.inBytes = 0; perf.outFrames = 0; perf.outBytes = 0;
     perf.batches = 0; perf.maxBatchFrames = 0; perf.maxBatchBytes = 0;
     perf.polls = 0; perf.pollMs = []; perf.pollMaxMs = 0; perf.pollFail = 0;
     perf.longTasks = 0; perf.longTotal = 0; perf.longMax = 0;
     perf.lastTotalIn = (perf.lastTotalIn || 0) + carryIn;
     perf.lastTotalOut = (perf.lastTotalOut || 0) + carryOut;
-    // start the next fps window right after reporting (20% duty cycle)
-    perfSampleFps(PERF_RAF_WINDOW_MS);
+    // start the next fps window right after reporting only when visible and active
+    // (avoid spinning 360 rAF callbacks on completely idle pages)
+    if (!document.hidden && (force || carryIn > 0 || carryOut > 0 || carryLong > 0)) {
+      perfSampleFps(PERF_RAF_WINDOW_MS);
+    }
   }
   var perfLastTick = 0;
   function perfReset() {
@@ -819,6 +884,7 @@
     }
   }
 
+  var textDecoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
   function parseHttpFrames(buf) {
     if (!buf || !buf.byteLength) return;
     var u8 = new Uint8Array(buf);
@@ -826,7 +892,7 @@
     var batchFrames = 0;
     var batchBytes = 0;
     while (off + 4 <= u8.length) {
-      var len = (u8[off] << 24) | (u8[off + 1] << 16) | (u8[off + 2] << 8) | u8[off + 3];
+      var len = ((u8[off] << 24) | (u8[off + 1] << 16) | (u8[off + 2] << 8) | u8[off + 3]) >>> 0;
       off += 4;
       if (len === 0 || off + len > u8.length) break;
       var payload = u8.slice(off, off + len);
@@ -843,15 +909,16 @@
       // known control line, silently dropping every later frame of that poll.
       if (payload.length > 1 && payload[0] === 0x7b) {
         var text = '';
-        try { text = new TextDecoder().decode(payload); } catch (e) { text = ''; }
+        try { text = textDecoder ? textDecoder.decode(payload) : ''; } catch (e) { text = ''; }
         if (text) handleControlText(text); else perf.controlDrops++;
         continue;
       }
-      var hex = '';
-      for (var k = 0; k < Math.min(payload.length, 8); k++) hex += ('0' + payload[k].toString(16)).slice(-2);
-      if (reported > 0) noteDelivered(hex, payload.length);        // error attribution only
-      if (window.__zb_debug) console.debug('[zb-debug] deliver ' + payload.length + 'B ' + hex);
-      perfIn(payload.length, payload[0], hex);
+      if (reported > 0 || window.__zb_debug) {
+        var hex = frameHex(payload);
+        if (reported > 0) noteDelivered(hex, payload.length);       // error attribution only
+        if (window.__zb_debug) console.debug('[zb-debug] deliver ' + payload.length + 'B ' + hex);
+      }
+      perfIn(payload.length, payload[0], payload);
       batchFrames++; batchBytes += payload.length;
       deliverToRenderer(payload);
     }
@@ -920,13 +987,24 @@
     connect();
   }
 
+  var httpOpenInFlight = false;
   function startHttpMode() {
-    if (mode === 'http' && httpSessionId) return;
+    if (mode === 'http' && (httpSessionId || httpOpenInFlight)) return;
     if (httpRetryTimer) { clearTimeout(httpRetryTimer); httpRetryTimer = 0; }
+    if (bootFallbackTimer) { clearTimeout(bootFallbackTimer); bootFallbackTimer = 0; }
+    clearReconnectTimer();
+    clearProbeTimer();
+    if (preReadyTimer) { clearTimeout(preReadyTimer); preReadyTimer = 0; }
     mode = 'http';
+    httpOpenInFlight = true;
     perf.fallbacks++;
     console.warn('[zcode-webui] websocket unavailable, switching to http polling bridge');
-    if (ws) { try { ws.close(); } catch (e) { /* ignore */ } ws = null; }
+    if (ws) {
+      var prevWs = ws;
+      ws = null;
+      prevWs.onopen = prevWs.onmessage = prevWs.onclose = prevWs.onerror = null;
+      try { prevWs.close(); } catch (e) { /* ignore */ }
+    }
     // tab + resume: the server attaches this page as a VIEW of the account's
     // running host. resume=1 (the page already booted) makes it a HOT switch of
     // the SAME renderer era — same host, same conversation handshake, ids
@@ -934,6 +1012,11 @@
     fetch('bridge/open?tab=' + encodeURIComponent(TAB_ID) + (everDelivered ? '&resume=1' : ''), { method: 'POST' })
       .then(function (r) { return r.json(); })
       .then(function (o) {
+        httpOpenInFlight = false;
+        if (mode !== 'http') {
+          if (o && o.id) fetch('bridge/close?id=' + encodeURIComponent(o.id), { method: 'POST', keepalive: true }).catch(function () {});
+          return;
+        }
         if (o && o.staleEra) {
           // the host no longer holds this page's era (server restart / reaped):
           // its event subscriptions can never be restored, so reload clean
@@ -956,6 +1039,7 @@
         flushUplink();
       })
       .catch(function (e) {
+        httpOpenInFlight = false;
         report('bridge-open-failed', String(e.message || e));
         // retry with backoff: a single failed open used to leave the page with
         // NO transport and NO recovery path — only a manual refresh could save it
@@ -973,6 +1057,7 @@
   // refresh/close leaves a parked relay view behind. With one host per account
   // this only drops the VIEW (the server keeps a running turn alive).
   function closeHttpMode() {
+    if (startupPollTimer) { clearTimeout(startupPollTimer); startupPollTimer = 0; }
     if (!httpSessionId) return;
     var id = httpSessionId;
     httpSessionId = null;
@@ -1032,8 +1117,10 @@
   // "no inbound at all for 45 s while visible" as dead (pongs arrive every 10 s
   // on an idle-but-healthy socket, so this only fires when the path is broken).
   var lastInboundAt = 0;
+  var visibleSince = document.visibilityState === 'hidden' ? 0 : Date.now();
   var PING_EVERY_MS = 10000;
   var STALE_VISIBLE_MS = 45000;
+  var STRICT_PROBE_MS = 6000;
   // A server from before this change does not answer pings. Without this guard a
   // page that fetched the new bootstrap against the old backend would keep
   // declaring the (healthy) socket dead once a minute. After three unanswered
@@ -1041,22 +1128,57 @@
   var pongSeen = false;
   var pingsSent = 0;
   var hbDisabled = false;
+  var reconnectTimer = 0;
+  var bootFallbackTimer = 0;
   // >= 3.16: the host migrates the database itself and streams
   // zcode:database-startup-state; the page must NOT synthesize "ready" then.
   // The server announces which mode and which startupId to use in its ready line.
   var serverStartup = { mode: 'synthetic', startupId: '' };
 
+  function clearReconnectTimer() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+  }
+  function clearProbeTimer() {
+    if (probeTimer) { clearTimeout(probeTimer); probeTimer = 0; }
+  }
+
   function connect() {
+    clearReconnectTimer();
+    clearProbeTimer();
+    lastProbeAt = 0;
+    if (preReadyTimer) { clearTimeout(preReadyTimer); preReadyTimer = 0; }
+    // Detach and close any lingering previous socket so a delayed onclose from
+    // an older WebSocket can never corrupt the new socket's state or increment
+    // wsOpenFails / spawn duplicate reconnect timers.
+    if (ws) {
+      var prev = ws;
+      ws = null;
+      prev.onopen = prev.onmessage = prev.onclose = prev.onerror = null;
+      if (prev.readyState === 0 || prev.readyState === 1) {
+        try { prev.close(); } catch (e) { /* ignore */ }
+      }
+    }
     wsVerified = false;                          // re-arm per connection (hot reconnects)
     wsOpened = false;
     preReadyFrames = [];                         // stale replay buffer from the previous socket
     preReadyBytes = 0;
-    if (preReadyTimer) { clearTimeout(preReadyTimer); preReadyTimer = 0; }
-    ws = new WebSocket(wsUrl());
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = function () { wsOpened = true; reloadAttempts = 0; hotAttempts = 0; wsOpenFails = 0; perf.wsOpens++; };
-    ws.onmessage = function (ev) {
+    var sock = new WebSocket(wsUrl());
+    ws = sock;
+    sock.binaryType = 'arraybuffer';
+    sock.onopen = function () {
+      if (ws !== sock) return;
+      if (bootFallbackTimer) { clearTimeout(bootFallbackTimer); bootFallbackTimer = 0; }
+      wsOpened = true;
       lastInboundAt = Date.now();
+      reloadAttempts = 0;
+      hotAttempts = 0;
+      wsOpenFails = 0;
+      perf.wsOpens++;
+    };
+    sock.onmessage = function (ev) {
+      if (ws !== sock) return;
+      lastInboundAt = Date.now();
+      if (probeTimer) clearProbeTimer();         // any inbound frame proves liveness
       // The first message is normally our ready line; a foreign websocket server
       // (code-server's own /ws, a proxy error page) would send its own text here
       // — that still has to fall back to http polling.
@@ -1091,7 +1213,7 @@
             flushUplink();                         // frames the renderer sent while offline
           } else {
             console.warn('[zcode-webui] unexpected ws peer, closing and falling back to http');
-            try { ws.close(); } catch (e) { /* ignore */ }
+            try { sock.close(); } catch (e) { /* ignore */ }
             startHttpMode();
           }
           return;
@@ -1103,12 +1225,12 @@
           if (preReadyTimer) clearTimeout(preReadyTimer);
           preReadyTimer = setTimeout(function () {
             preReadyTimer = 0;
-            if (wsVerified) return;
+            if (ws !== sock || wsVerified) return;
             console.warn('[zcode-webui] ' + preReadyFrames.length + ' frame(s) (' + preReadyBytes +
               'B) with no ready line, treating the peer as foreign and falling back to http');
             preReadyFrames = [];
             preReadyBytes = 0;
-            try { if (ws) ws.close(); } catch (e) { /* ignore */ }
+            try { sock.close(); } catch (e) { /* ignore */ }
             startHttpMode();
           }, 3000);
           return;
@@ -1117,7 +1239,7 @@
           preReadyBytes + 'B) with no ready line, falling back to http');
         preReadyFrames = [];
         preReadyBytes = 0;
-        try { if (ws) ws.close(); } catch (e) { /* ignore */ }
+        try { sock.close(); } catch (e) { /* ignore */ }
         startHttpMode();
         return;
       }
@@ -1130,24 +1252,32 @@
       // The official renderer's port transport accepts ONLY Uint8Array
       // (e.data instanceof Uint8Array); an ArrayBuffer is silently dropped.
       var u8 = ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data);
-      var hx = '';
-      for (var k = 0; k < Math.min(u8.length, 8); k++) hx += ('0' + u8[k].toString(16)).slice(-2);
-      if (reported > 0) noteDelivered(hx, u8.length);              // error attribution only
-      if (window.__zb_debug) console.debug('[zb-debug] ws deliver ' + u8.length + 'B ' + hx);
-      perfIn(u8.length, u8[0], hx);
+      if (reported > 0 || window.__zb_debug) {
+        var hx = frameHex(u8);
+        if (reported > 0) noteDelivered(hx, u8.length);             // error attribution only
+        if (window.__zb_debug) console.debug('[zb-debug] ws deliver ' + u8.length + 'B ' + hx);
+      }
+      perfIn(u8.length, u8[0], u8);
       deliverToRenderer(u8);
     };
-    ws.onclose = function (ev) {
+    sock.onclose = function (ev) {
+      if (ws !== sock) return;
+      clearProbeTimer();
+      if (preReadyTimer) { clearTimeout(preReadyTimer); preReadyTimer = 0; }
       if (mode !== 'ws') return;
       if (!wsOpened) {
         // Open failure. Before the first successful bootstrap this is the
         // "proxy refuses websocket upgrades" case → http fallback. AFTER the
         // page has booted it is almost always transient (laptop waking, parked
         // tab, network blip): keep hot-retrying ws — flipping to http here used
-        // to strand an already-booted renderer on a brand-new host. Only after
-        // several consecutive failures do we accept ws is really gone.
-        wsOpenFails++;
-        if (!everDelivered || wsOpenFails >= 5) { startHttpMode(); return; }
+        // to strand an already-booted renderer on a brand-new host. While hidden
+        // (mobile OS suspends background network) NEVER flip to http; only after
+        // several consecutive visible failures do we accept ws is really gone.
+        if (!everDelivered) { wsOpenFails++; startHttpMode(); return; }
+        if (!isHidden()) {
+          wsOpenFails++;
+          if (wsOpenFails >= 5) { startHttpMode(); return; }
+        }
         scheduleHotReconnect();
         return;
       }
@@ -1170,7 +1300,7 @@
       // server re-adopts the same running host, no reload, nothing visible
       scheduleHotReconnect();
     };
-    ws.onerror = function () { /* onclose follows */ };
+    sock.onerror = function () { /* onclose follows */ };
   }
 
   // ---- lifecycle-aware recovery (module scope: registered exactly once) ----
@@ -1192,35 +1322,54 @@
         'background:#1f2937;color:#f9fafb;font:13px/1.4 system-ui,sans-serif;padding:8px 14px;border-radius:999px;' +
         'box-shadow:0 4px 12px rgba(0,0,0,.3);pointer-events:none;';
       (document.body || document.documentElement).appendChild(el);
+      setTimeout(function () { try { if (el.parentNode) el.parentNode.removeChild(el); } catch (e) { /* ignore */ } }, 8000);
     } catch (e) { /* ignore */ }
   }
   function scheduleHotReconnect() {
-    var delay = Math.min(1000 * Math.pow(2, Math.min(hotAttempts, 4)), 10000);
+    if (reconnectTimer) return;
+    // Gentler backoff when hidden so backgrounded tabs do not thrash reconnects
+    // while OS/proxy drops sockets; visibilitychange/focus cancels this timer
+    // and reconnects immediately on return.
+    var delay = (isHidden() && everDelivered)
+      ? Math.min(5000 * Math.pow(2, Math.min(hotAttempts, 3)), 30000)
+      : Math.min(1000 * Math.pow(2, Math.min(hotAttempts, 4)), 10000);
     hotAttempts++;
     perf.reconnects++;
-    setTimeout(function () {
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = 0;
       if (mode !== 'ws' || (ws && (ws.readyState === 0 || ws.readyState === 1))) return;
       connect();
     }, delay);
   }
   var probeTimer = 0;
+  var lastProbeAt = 0;
   // strict: used when the page comes back to the foreground — if the pong does
-  // not arrive within 3 s the socket is declared dead right away instead of
-  // waiting for the 45 s interval.
+  // not arrive within STRICT_PROBE_MS the socket is declared dead right away
+  // instead of waiting for the 45 s interval.
   function probeNow(strict) {
     if (hbDisabled || mode !== 'ws' || !ws || ws.readyState !== 1) return;
-    try { ws.send('{"kind":"zcode-webui-ping"}'); } catch (e) { /* ignore */ }
+    var sock = ws;
+    var now = Date.now();
+    if (strict) {
+      // Recently saw traffic, recently probed, or already probing this socket:
+      // skip duplicate ping across simultaneous visibilitychange + focus events.
+      if (lastInboundAt && now - lastInboundAt < 3000) return;
+      if (lastProbeAt && now - lastProbeAt < 3000) return;
+      if (probeTimer) return;
+    }
+    lastProbeAt = now;
+    try { sock.send('{"kind":"zcode-webui-ping"}'); } catch (e) { /* ignore */ }
     pingsSent++;
     // only enforce the deadline once we know this backend answers probes
     if (!strict || !(pongSeen || pingsSent > 3)) return;
     var before = lastInboundAt;
-    if (probeTimer) clearTimeout(probeTimer);
+    clearProbeTimer();
     probeTimer = setTimeout(function () {
       probeTimer = 0;
-      if (lastInboundAt === before && ws && ws.readyState === 1) {
-        try { ws.close(); } catch (e) { /* ignore */ }   // -> hot reconnect
+      if (ws === sock && lastInboundAt === before && sock.readyState === 1) {
+        try { sock.close(); } catch (e) { /* ignore */ }   // -> hot reconnect
       }
-    }, 3000);
+    }, STRICT_PROBE_MS);
   }
   // a socket that reported OPEN but has delivered nothing for a long time while
   // the page is visible is dead: closing it drives the normal hot-reconnect path
@@ -1233,28 +1382,39 @@
       return;
     }
     if (!pongSeen) { probeNow(false); return; }   // still waiting for the first pong
-    var idle = Date.now() - lastInboundAt;
-    if (idle > STALE_VISIBLE_MS) {
+    var now = Date.now();
+    var idle = now - lastInboundAt;
+    // Wait until the page has ALSO been visible for STALE_VISIBLE_MS before
+    // declaring the socket stale: while hidden we intentionally stopped sending
+    // app-level pings, so a healthy idle socket returning from background has an
+    // old lastInboundAt and must be checked via probeNow(true) instead of being
+    // killed immediately on wake.
+    if (idle > STALE_VISIBLE_MS && (!visibleSince || now - visibleSince > STALE_VISIBLE_MS)) {
       try { ws.close(); } catch (e) { /* ignore */ }   // onclose → hot reconnect
       return;
     }
-    probeNow();
+    probeNow(false);
   }, PING_EVERY_MS);
   window.addEventListener('focus', function () {
+    if (!visibleSince && !isHidden()) visibleSince = Date.now();
     postPresence(false);
     if (mode !== 'ws') return;
     if (!ws || ws.readyState > 1) { hotAttempts = 0; connect(); return; }
     probeNow(true);
   });
   window.addEventListener('online', function () {
-    postPresence(false);
+    postPresence(false, 0, true);
     if (mode !== 'ws') return;
     hotAttempts = 0; reloadAttempts = 0; wsOpenFails = 0;
     if (!ws || ws.readyState > 1) connect();
     else probeNow(true);
   });
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState !== 'visible') return;
+    if (document.visibilityState !== 'visible') {
+      visibleSince = 0;
+      return;
+    }
+    visibleSince = Date.now();
     postPresence(false);
     // back in the foreground: fresh recovery budget + immediate action
     hotAttempts = 0;
@@ -1271,6 +1431,7 @@
   });
   window.addEventListener('pageshow', function (ev) {
     presenceClosed = false;
+    visibleSince = isHidden() ? 0 : Date.now();
     postPresence(false);
     if (!ev.persisted) return;                     // bfcache restore: socket is dead
     hotAttempts = 0; reloadAttempts = 0; wsOpenFails = 0;
@@ -1285,7 +1446,7 @@
   window.__zwebui_ws = function () { return ws ? ws.readyState : -1; };
   window.__zwebui_wsDrop = function () { try { if (ws) ws.close(); } catch (e) { /* ignore */ } };
   // debug/test hook: renew the presence lease now (or send the closing beacon)
-  window.__zwebui_presence = function (closing, ttlMs) { postPresence(!!closing, Number(ttlMs) || 0); };
+  window.__zwebui_presence = function (closing, ttlMs) { postPresence(!!closing, Number(ttlMs) || 0, true); };
   // debug/test hook: render an advisory notice exactly like the gap/resent paths
   window.__zwebui_notice = function (text, actionText, onClick, closable) {
     showNotice(text, actionText, onClick, closable);
@@ -1294,17 +1455,19 @@
   // (goes through the uplink buffer when the transport is down)
   window.__zwebui_send = function (data) { sendToBridge(data); };
 
-  // ---- sidebar interaction audit ------------------------------------------------
-  // Diagnoses "after refresh the FIRST-clicked workspace directory collapses
-  // fine but can never be expanded again, while other directories keep
-  // toggling". Every click on a sidebar toggle ([aria-expanded]: workspace
-  // group rows AND file-tree folders) is recorded; 2.5s later the same row is
-  // re-inspected — if its state did not flip, a "wedge" line goes to the
-  // server log together with document.elementFromPoint at the click position
-  // (catches invisible overlays: stuck tooltips/drag ghosts/popovers) and the
-  // renderer's own recent decision logs. All client-side: takes effect on the
-  // next page refresh, no server restart involved.
+  // ---- sidebar interaction audit (opt-in: ?sidebarAudit=1) --------------------
+  // Previously always-on to diagnose the touch drag-to-reorder sidebar wedge
+  // (now fixed in web/zcode-bridge.js). Left off by default because it wrapped
+  // console.info, polled localStorage every 1s, and spammed POST /api/log on
+  // mobile chat swipes/clicks; enable with ?sidebarAudit=1 or
+  // localStorage.setItem('zwebui-sidebar-audit', '1') when debugging.
   (function () {
+    var auditEnabled = false;
+    try {
+      var aqs = new URLSearchParams(window.location.search);
+      auditEnabled = aqs.get('sidebarAudit') === '1' || localStorage.getItem('zwebui-sidebar-audit') === '1';
+    } catch (e) { /* ignore */ }
+    if (!auditEnabled) return;
     var AUDIT_MAX = 60, audited = 0;
     var recentInfo = [];                       // renderer decision lines worth attaching
     try {
@@ -1348,12 +1511,9 @@
       }
       return out.join(' < ');
     }
-    // every [aria-expanded] row with the same label — duplicates expose stale
-    // layers (closing drawer animations, swapped views) whose handlers still run
-    // but whose rendering no longer follows the store
     function twins(label) {
       var out = [];
-      var nodes = document.querySelectorAll('[aria-expanded]');
+      var nodes = document.querySelectorAll('[data-workspace-sidebar-panel] [aria-expanded]');
       for (var i = 0; i < nodes.length; i++) {
         var n = nodes[i];
         if (rowLabel(n) === label) {
@@ -1363,9 +1523,6 @@
       }
       return out;
     }
-    // React re-renders replace the DOM node, so the after-state must RE-QUERY:
-    // prefer the element now sitting at the row's original center (the row keeps
-    // its position through expand/collapse), then fall back to a label match.
     function findLive(el) {
       try {
         var r = el.getBoundingClientRect();
@@ -1376,7 +1533,7 @@
         }
       } catch (e) { /* detached */ }
       var label = rowLabel(el);
-      var nodes = document.querySelectorAll('[aria-expanded]');
+      var nodes = document.querySelectorAll('[data-workspace-sidebar-panel] [aria-expanded]');
       for (var i = 0; i < nodes.length; i++) {
         var n = nodes[i];
         if (n === el) return n;
@@ -1384,13 +1541,12 @@
       }
       return null;
     }
-    // touch swipe/scroll trail: the user reports the wedge follows 上划/下划 —
-    // record swipes that start on a sidebar row (dnd-kit PointerSensor
-    // activates at 8px; a swipe that crosses it can start a drag)
     var swipe = null, swipes = 0;
     document.addEventListener('pointerdown', function (ev) {
       if (ev.pointerType !== 'touch' || swipes >= 30) return;
-      var el = ev.target && ev.target.closest ? ev.target.closest('[aria-expanded],[role="treeitem"]') : null;
+      var t = ev.target;
+      if (!t || !t.closest || !t.closest('[data-workspace-sidebar-panel]')) return;
+      var el = t.closest('[aria-expanded],[role="treeitem"]');
       swipe = el ? { x: ev.clientX, y: ev.clientY, label: rowLabel(el), ae: el.getAttribute('aria-expanded') } : null;
     }, true);
     document.addEventListener('pointerup', function (ev) {
@@ -1398,11 +1554,11 @@
       var dx = ev.clientX - swipe.x, dy = ev.clientY - swipe.y;
       if (dx * dx + dy * dy >= 64) {   // ≥8px: crossed dnd's activation distance
         swipes++;
-        auditLog('swipe ' + swipe.label.slice(0, 20) + ' ae=' + swipe.ae + ' Δ=' + Math.round(dx) + ',' + Math.round(dy) + (ev.type === 'pointercancel' ? ' CANCELLED' : ''));
+        auditLog('swipe ' + swipe.label.slice(0, 20) + ' ae=' + swipe.ae + ' Δ=' + Math.round(dx) + ',' + Math.round(dy));
       }
       swipe = null;
     }, true);
-    document.addEventListener('pointercancel', function (ev) {
+    document.addEventListener('pointercancel', function () {
       if (!swipe) return;
       swipes++;
       auditLog('swipe ' + swipe.label.slice(0, 20) + ' ae=' + swipe.ae + ' CANCELLED mid-gesture (browser took over)');
@@ -1412,7 +1568,9 @@
     document.addEventListener('click', function (ev) {
       if (audited >= AUDIT_MAX || ev.clientX > 420) return;   // sidebar region only
       if (ev.clientX === 0 && ev.clientY === 0) return;       // synthetic el.click() noise
-      var el = ev.target && ev.target.closest ? ev.target.closest('[aria-expanded]') : null;
+      var t = ev.target;
+      if (!t || !t.closest || !t.closest('[data-workspace-sidebar-panel]')) return;
+      var el = t.closest('[aria-expanded]');
       if (!el) return;
       var at = { x: Math.round(ev.clientX), y: Math.round(ev.clientY) };
       var before = describe(el);
@@ -1437,11 +1595,11 @@
         auditLog(msg);
       }, 2500);
     }, true);
-    // expansion-map trail: the tabStore persists every toggle here
     try {
       var EXP_KEY = 'zcode-workspace-expansion';
       var lastMap = null;
       setInterval(function () {
+        if (document.hidden) return;
         var cur = null;
         try { cur = localStorage.getItem(EXP_KEY); } catch (e) { return; }
         if (cur !== lastMap) {
@@ -1586,7 +1744,8 @@
   // windows before degrading to long-polling
   var httpFallbackTries = 0;
   function maybeStartHttpMode() {
-    if (wsOpened || mode !== 'ws') return;
+    bootFallbackTimer = 0;
+    if (wsOpened || everDelivered || mode !== 'ws') return;
     // ?transport=http is meant to FORCE the relay (that is how the ws-less proxy
     // deployments are exercised). It used to fall into the CONNECTING ladder
     // below, so a local ws that opened within 9 s silently won and the "forced"
@@ -1594,12 +1753,12 @@
     // crash impossible. Explicit beats automatic.
     if (forceHttp) { startHttpMode(); return; }
     if (ws && ws.readyState === 0 && httpFallbackTries++ < 3) {
-      setTimeout(maybeStartHttpMode, 3000);
+      bootFallbackTimer = setTimeout(maybeStartHttpMode, 3000);
       return;
     }
     startHttpMode();
   }
-  setTimeout(maybeStartHttpMode, forceHttp ? 1 : 3000);
+  bootFallbackTimer = setTimeout(maybeStartHttpMode, forceHttp ? 1 : 3000);
 
   // watchdog: if the official app never mounts, reload once (fresh attempt)
   setTimeout(function () {

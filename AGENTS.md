@@ -1,13 +1,25 @@
 # AGENTS.md — zcode-webui 项目约定
 
-> **最近变更（2026-11-23，部署 4.0.0）**：官方 4.0.0 仍是 bundled-host 布局，现有垫片
-> （含 3.18 的 credential-cipher 桥）无需新通道即可启动。渲染层 4.0 只新增 4 个
-> `window.zcode.*`（预装工具 / reply language），`web/zcode-bridge.js` 已补显式桩；三个
-> 3.16+ 运行时补丁（refresh / balance-cache / browser-ctx）锚点在 4.0 全部命中。生产已从
-> 3.17.2 切到 4.0.0（`~/.zcode/server-4.0` + `vendor/renderer`，旧渲染层与 `server-3.17`
-> 保留可回滚）。细节见 `docs/upgrade-4.0-2026-11-23.md`。
+> **最近变更（2026-12-12，性能与会话生命周期治理）**：① 根治 `Captcha verification request timed out`（实为
+> `latestAgentWriteAt()` 每 5s 同步全表扫 2.5 GB `db.sqlite` 卡死主线程 + `credential-cipher-request`
+> 被单通道 Node IPC 队头阻塞 >180s）：改为 `statSync` 读 `db.sqlite`/`-wal` mtime、`port-shim.mjs`
+> 宿主进程内就地解密并过滤无效 `info` 日志、规范 `deviceMid` UUID 与帧/RPC 热路径；② 修复 4.x
+> `agent-proc-reaper` 0 回收（支持 depth-1、速率判闲、MCP 子进程识别与按工作区保护）、`memory-guard`
+> 增补整树 RSS+Swap 统计与压力定向回收、以及 `eraByTab`/单 tab 租约/并发覆盖/WS 背压/`PromiseCancel`
+> 泄漏；③ 优化 `web/bootstrap.js` 与 `web/zcode-bridge.js`（修复切后台回来误断连、按需挂载
+> `MutationObserver`、消除每帧 hex 分配与 `sidebar-audit`/空闲 `perf` 刷屏）。
 >
-> **前次变更（2026-11-16，v0.10.0）**：① 宿主内存守卫改 RSS+swap 口径；② 新增闲置 `zcode-cli`
+> **前次变更（2026-12-01，部署 4.1.2）**：官方 4.1.2 仍是 bundled-host 布局，现有 host16 与
+> credential-cipher 桥无需新通道。渲染层新增 5 个 `window.zcode.*`（Chrome/Edge 扩展与预览），
+> `web/zcode-bridge.js` 已补显式桩；三个 3.16+ 运行时补丁锚点全部命中。生产已切到 4.1.2
+> （`~/.zcode/server-4.1` + `vendor/renderer`），4.0.0 渲染层与 `server-4.0` 保留可回滚。
+> smoke、真实浏览器、设置页、真实 GLM-5.4 回合及守卫检查全绿。细节见
+> `docs/upgrade-4.1.2-2026-12-01.md`。
+>
+> **前次变更（2026-11-23，部署 4.0.0）**：4.0 仍用整包 host16 布局，补 4 个预装工具 /
+> reply language API 桩后即可运行，详见 `docs/upgrade-4.0-2026-11-23.md`。
+>
+> **更早变更（2026-11-16，v0.10.0）**：① 宿主内存守卫改 RSS+swap 口径；② 新增闲置 `zcode-cli`
 > 回收器（`src/agent-proc-reaper.mjs`）；③ **3.18.2 已打通**——真正卡点是宿主的凭据加密桥
 > （`credential-cipher-request` 曾被 server 丢弃，导致启动永挂），由 `src/credential-cipher.mjs` +
 > `src/host.mjs` 按「主进程」角色应答解决，沙箱 UI 门禁全绿；生产仍钉 3.17.2 待切换。
@@ -150,17 +162,16 @@ shell、以及正在执行的 restart 脚本会一起死，`start` 永远执行�
 
 ### 版本钉位
 
-- 本机部署：**4.0.0**（host16 整包路径：`scripts/install-316.sh <deb> --dest ~/.zcode/server-4.0`，
-  渲染层 `vendor/renderer`，运行时 `~/.zcode/server -> server-4.0`；旧 3.17.2 渲染层与
-  `~/.zcode/server-3.17` 保留可回滚，见 `docs/upgrade-4.0-2026-11-23.md`）。
+- 本机部署：**4.1.2**（host16 整包路径：`scripts/install-316.sh <deb> --dest ~/.zcode/server-4.1`，
+  渲染层 `vendor/renderer`，运行时 `~/.zcode/server -> server-4.1`；上一版 4.0.0 渲染层与
+  `~/.zcode/server-4.0` 保留可回滚，见 `docs/upgrade-4.1.2-2026-12-01.md`）。
 - **组件式升级器**（`zcode-update.sh` 的 `PINNED_VERSION`/`SHIM_MAX_SUPPORTED`、
   `scripts/fetch-renderer.sh` 的 `ZCODE_VERSION`、`src/upgrade.mjs` 的 `DEFAULT_VERSION`/
   `SHIM_MAX_SUPPORTED`）仍是 **3.15.3**——那是最后一版有分平台组件清单的官方发布；3.16+
-  （含 4.0）必须走整包安装器，所以这些常量刻意不跟着升，避免自动升级误用组件路径。
-- **备份保留策略**：只留「当前版 + 上一版」。2026-11-23 已清理 3.12.3 / 3.14.3 / 3.15.3 / 3.16.3
-  的渲染层备份与 `server-3.14` / `server-3.15` / `server-3.16`；保留当前 4.0.0 与上一版 3.17.2
-  （`vendor/renderer.bak-3.17.2-*`、`~/.zcode/server-3.17`）。`server-3.18` 与
-  `renderer-3.18.2` 是兼容性参考，不纳入“升级备份”清理。
+  （含 4.x）必须走整包安装器，所以这些常量刻意不跟着升，避免自动升级误用组件路径。
+- **备份保留策略**：只留「当前版 + 最近一个旧版」。2026-12-02 已清理全部 3.x 运行时/渲染层、
+  两个 `renderer.replaced-*` 和重复的 4.0 暂存渲染层；保留当前 4.1.2 与唯一回滚版 4.0.0
+  （`vendor/renderer.bak-4.0.0-20261201-161138`、`~/.zcode/server-4.0`）。
 
 ### 会话置顶（pin）禁用（2026-09-18）
 
