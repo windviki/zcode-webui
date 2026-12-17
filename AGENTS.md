@@ -1,6 +1,12 @@
 # AGENTS.md — zcode-webui 项目约定
 
-> **最近变更（2026-12-12，性能与会话生命周期治理）**：① 根治 `Captcha verification request timed out`（实为
+> **最近变更（2026-12-17，部署 4.2.1）**：官方 4.2.1 仍为 bundled-host 布局，渲染层
+> `window.zcode.*` 与 4.2.0 一致（154 个，无增删），三个运行时性能补丁锚点全部命中。生产 smoke、
+> 真实浏览器、设置/使用统计、项目选择器、侧栏与热重连回归通过。另修复 4.x 配额自动重置守卫
+> 只进 observer 的问题：`src/quota-reset-guard.cjs` 现在识别 bundled host 入口与进程标题 `zcode-host`，
+> 而 `zcode-cli` 仍只做观察；细节见 `docs/upgrade-4.2.1-2026-12-17.md`。
+>
+> **前次变更（2026-12-12，性能与会话生命周期治理）**：① 根治 `Captcha verification request timed out`（实为
 > `latestAgentWriteAt()` 每 5s 同步全表扫 2.5 GB `db.sqlite` 卡死主线程 + `credential-cipher-request`
 > 被单通道 Node IPC 队头阻塞 >180s）：改为 `statSync` 读 `db.sqlite`/`-wal` mtime、`port-shim.mjs`
 > 宿主进程内就地解密并过滤无效 `info` 日志、规范 `deviceMid` UUID 与帧/RPC 热路径；② 修复 4.x
@@ -162,16 +168,15 @@ shell、以及正在执行的 restart 脚本会一起死，`start` 永远执行�
 
 ### 版本钉位
 
-- 本机部署：**4.1.2**（host16 整包路径：`scripts/install-316.sh <deb> --dest ~/.zcode/server-4.1`，
-  渲染层 `vendor/renderer`，运行时 `~/.zcode/server -> server-4.1`；上一版 4.0.0 渲染层与
-  `~/.zcode/server-4.0` 保留可回滚，见 `docs/upgrade-4.1.2-2026-12-01.md`）。
+- 本机部署：**4.2.1**（host16 整包路径：`scripts/install-316.sh <deb> --dest ~/.zcode/server-4.2.1`，
+  渲染层 `vendor/renderer`，运行时 `~/.zcode/server -> server-4.2.1`；上一版 4.2.0 渲染层与
+  `~/.zcode/server-4.2` 保留可回滚，见 `docs/upgrade-4.2.1-2026-12-17.md`）。
 - **组件式升级器**（`zcode-update.sh` 的 `PINNED_VERSION`/`SHIM_MAX_SUPPORTED`、
   `scripts/fetch-renderer.sh` 的 `ZCODE_VERSION`、`src/upgrade.mjs` 的 `DEFAULT_VERSION`/
   `SHIM_MAX_SUPPORTED`）仍是 **3.15.3**——那是最后一版有分平台组件清单的官方发布；3.16+
   （含 4.x）必须走整包安装器，所以这些常量刻意不跟着升，避免自动升级误用组件路径。
-- **备份保留策略**：只留「当前版 + 最近一个旧版」。2026-12-02 已清理全部 3.x 运行时/渲染层、
-  两个 `renderer.replaced-*` 和重复的 4.0 暂存渲染层；保留当前 4.1.2 与唯一回滚版 4.0.0
-  （`vendor/renderer.bak-4.0.0-20261201-161138`、`~/.zcode/server-4.0`）。
+- **备份保留策略**：只留「当前版 + 最近一个旧版」。当前为 4.2.1，唯一回滚版为 4.2.0
+  （`vendor/renderer.bak-4.2.0-20261217-071231`、`~/.zcode/server-4.2`）。
 
 ### 会话置顶（pin）禁用（2026-09-18）
 

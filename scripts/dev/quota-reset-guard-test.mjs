@@ -534,6 +534,18 @@ const dflt = await probe({ ZCODE_WEBUI_QUOTA_RESET: '' }, `
 `);
 check('no env + no switch file → the default is now OFF (opt-in)', dflt.status === 0 && /MODE=off/.test(dflt.out), dflt.out.trim().slice(-80));
 
+const host16Entry = await probe({ ZCODE_WEBUI_QUOTA_RESET: 'off' }, `
+  process.title = 'node';
+  process.argv[1] = '/runtime/app/out/host/index.js';
+  require(${JSON.stringify(path.join(ROOT, 'src', 'quota-reset-guard.cjs'))});
+`);
+check('bundled host entry starts the engine even before the official process title is set', host16Entry.status === 0 && /armed \(off\b/.test(host16Entry.out) && !/observer mode/.test(host16Entry.out), host16Entry.out.trim().slice(-120));
+const agentTitle = await probe({ ZCODE_WEBUI_QUOTA_RESET: 'off' }, `
+  process.title = 'zcode-cli';
+  require(${JSON.stringify(path.join(ROOT, 'src', 'quota-reset-guard.cjs'))});
+`);
+check('4.x zcode-cli child stays an observer', agentTitle.status === 0 && /observer mode/.test(agentTitle.out) && !/armed \(/.test(agentTitle.out), agentTitle.out.trim().slice(-120));
+
 // off is no longer "don't even load": the guard installs itself (so the web ♻
 // chip can wake it) and holds fire; flipping the switch file mid-run must take
 // effect on the very next tick, without a respawn.

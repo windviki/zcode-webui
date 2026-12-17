@@ -888,7 +888,9 @@ function install() {
 }
 
 function start() {
-  const isHost = process.argv.some((a) => /zcode-server\.cjs$/.test(a))
+  const isHost = process.argv.some((a) => /zcode-server\.cjs$/.test(a)
+      || /[\\/]app[\\/]out[\\/]host[\\/]index\.js$/.test(a))
+    || process.title === 'zcode-host'
     || (process.env.ZCODE_WEBUI_QUOTA_RESET_ROLE || '') === 'host';
   if (globalThis[STATE_KEY]) { log('already installed in this process, nothing to do'); return; }
   globalThis[STATE_KEY] = { cfg: CFG, stats: STATS };
